@@ -139,6 +139,8 @@ defmodule SymphonyElixir.Orchestrator do
               |> schedule_issue_retry(issue_id, 1, %{
                 identifier: running_entry.identifier,
                 delay_type: :continuation,
+                parent_id: running_entry_issue_parent_id(running_entry),
+                parent_identifier: running_entry_issue_parent_identifier(running_entry),
                 worker_host: Map.get(running_entry, :worker_host),
                 workspace_path: Map.get(running_entry, :workspace_path)
               })
@@ -318,7 +320,21 @@ defmodule SymphonyElixir.Orchestrator do
           {:ok, Issue.t()} | {:skip, Issue.t() | :missing} | {:error, term()}
   def revalidate_issue_for_dispatch_for_test(%Issue{} = issue, issue_fetcher)
       when is_function(issue_fetcher, 1) do
-    revalidate_issue_for_dispatch(issue, issue_fetcher, terminal_state_set())
+    revalidate_issue_for_dispatch(issue, issue_fetcher, terminal_state_set(), %{})
+  end
+
+  @doc false
+  @spec revalidate_issue_for_dispatch_for_test(Issue.t(), ([String.t()] -> term()), map()) ::
+          {:ok, Issue.t()} | {:skip, Issue.t() | :missing} | {:error, term()}
+  def revalidate_issue_for_dispatch_for_test(%Issue{} = issue, issue_fetcher, metadata)
+      when is_function(issue_fetcher, 1) and is_map(metadata) do
+    revalidate_issue_for_dispatch(issue, issue_fetcher, terminal_state_set(), metadata)
+  end
+
+  @doc false
+  @spec retry_dispatchable_issue_for_test(Issue.t(), map()) :: boolean()
+  def retry_dispatchable_issue_for_test(%Issue{} = issue, metadata) when is_map(metadata) do
+    retry_dispatchable_issue?(issue, metadata, terminal_state_set())
   end
 
   @doc false
@@ -349,9 +365,13 @@ defmodule SymphonyElixir.Orchestrator do
       terminal_issue_state?(issue.state, terminal_states) ->
         Logger.info("Issue moved to terminal state: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
-        terminate_running_issue(state, issue.id, true)
+        continuation_metadata = continuation_metadata_from_issue(state, issue)
 
-      !issue_routable_to_worker?(issue) ->
+        state
+        |> terminate_running_issue(issue.id, true)
+        |> maybe_schedule_midturn_parent_continuation(issue.id, continuation_metadata)
+
+      !running_issue_routable_to_worker?(issue) ->
         Logger.info("Issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; stopping active agent")
 
         terminate_running_issue(state, issue.id, false)
@@ -362,7 +382,11 @@ defmodule SymphonyElixir.Orchestrator do
       true ->
         Logger.info("Issue moved to non-active state: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
-        terminate_running_issue(state, issue.id, false)
+        continuation_metadata = continuation_metadata_from_issue(state, issue)
+
+        state
+        |> terminate_running_issue(issue.id, false)
+        |> maybe_schedule_midturn_parent_continuation(issue.id, continuation_metadata)
     end
   end
 
@@ -612,6 +636,12 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp issue_routable_to_worker?(_issue), do: true
 
+  defp running_issue_routable_to_worker?(%Issue{} = issue) do
+    issue_routable_to_worker?(issue) or continuation_routable_to_worker?(issue)
+  end
+
+  defp running_issue_routable_to_worker?(_issue), do: false
+
   defp todo_issue_blocked_by_non_terminal?(
          %Issue{state: issue_state, blocked_by: blockers},
          terminal_states
@@ -657,8 +687,15 @@ defmodule SymphonyElixir.Orchestrator do
     |> MapSet.new()
   end
 
-  defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
-    case revalidate_issue_for_dispatch(issue, &Tracker.fetch_issue_states_by_ids/1, terminal_state_set()) do
+  defp dispatch_issue(%State{} = state, issue), do: dispatch_issue(state, issue, nil, nil, %{})
+
+  defp dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host, retry_metadata) do
+    case revalidate_issue_for_dispatch(
+           issue,
+           &Tracker.fetch_issue_states_by_ids/1,
+           terminal_state_set(),
+           retry_metadata
+         ) do
       {:ok, %Issue{} = refreshed_issue} ->
         do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host)
 
@@ -742,11 +779,16 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
-       when is_binary(issue_id) and is_function(issue_fetcher, 1) do
+  defp revalidate_issue_for_dispatch(
+         %Issue{id: issue_id},
+         issue_fetcher,
+         terminal_states,
+         retry_metadata
+       )
+       when is_binary(issue_id) and is_function(issue_fetcher, 1) and is_map(retry_metadata) do
     case issue_fetcher.([issue_id]) do
       {:ok, [%Issue{} = refreshed_issue | _]} ->
-        if retry_candidate_issue?(refreshed_issue, terminal_states) do
+        if retry_dispatchable_issue?(refreshed_issue, retry_metadata, terminal_states) do
           {:ok, refreshed_issue}
         else
           {:skip, refreshed_issue}
@@ -760,7 +802,8 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp revalidate_issue_for_dispatch(issue, _issue_fetcher, _terminal_states), do: {:ok, issue}
+  defp revalidate_issue_for_dispatch(issue, _issue_fetcher, _terminal_states, _retry_metadata),
+    do: {:ok, issue}
 
   defp complete_issue(%State{} = state, issue_id) do
     %{
@@ -782,6 +825,8 @@ defmodule SymphonyElixir.Orchestrator do
     error = pick_retry_error(previous_retry, metadata)
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
+    parent_id = pick_retry_parent_id(previous_retry, metadata)
+    parent_identifier = pick_retry_parent_identifier(previous_retry, metadata)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -804,7 +849,9 @@ defmodule SymphonyElixir.Orchestrator do
             identifier: identifier,
             error: error,
             worker_host: worker_host,
-            workspace_path: workspace_path
+            workspace_path: workspace_path,
+            parent_id: parent_id,
+            parent_identifier: parent_identifier
           })
     }
   end
@@ -816,7 +863,9 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: Map.get(retry_entry, :identifier),
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
-          workspace_path: Map.get(retry_entry, :workspace_path)
+          workspace_path: Map.get(retry_entry, :workspace_path),
+          parent_id: Map.get(retry_entry, :parent_id),
+          parent_identifier: Map.get(retry_entry, :parent_identifier)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -830,7 +879,7 @@ defmodule SymphonyElixir.Orchestrator do
     case Tracker.fetch_candidate_issues() do
       {:ok, issues} ->
         issues
-        |> find_issue_by_id(issue_id)
+        |> select_retry_issue(issue_id, metadata)
         |> handle_retry_issue_lookup(state, issue_id, attempt, metadata)
 
       {:error, reason} ->
@@ -846,7 +895,7 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp handle_retry_issue_lookup(%Issue{} = issue, state, issue_id, attempt, metadata) do
+  defp handle_retry_issue_lookup({:current, %Issue{} = issue}, state, issue_id, attempt, metadata) do
     terminal_states = terminal_state_set()
 
     cond do
@@ -856,7 +905,7 @@ defmodule SymphonyElixir.Orchestrator do
         cleanup_issue_workspace(issue.identifier, metadata[:worker_host])
         {:noreply, release_issue_claim(state, issue_id)}
 
-      retry_candidate_issue?(issue, terminal_states) ->
+      retry_dispatchable_issue?(issue, metadata, terminal_states) ->
         handle_active_retry(state, issue, attempt, metadata)
 
       true ->
@@ -866,7 +915,26 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp handle_retry_issue_lookup(nil, state, issue_id, _attempt, _metadata) do
+  defp handle_retry_issue_lookup({:sibling, current_issue, %Issue{} = sibling_issue}, state, issue_id, attempt, metadata) do
+    updated_metadata =
+      metadata
+      |> Map.put(:identifier, sibling_issue.identifier)
+      |> Map.put(:parent_id, sibling_issue.parent_id || metadata[:parent_id])
+      |> Map.put(:parent_identifier, sibling_issue.parent_identifier || metadata[:parent_identifier])
+
+    state =
+      state
+      |> maybe_cleanup_terminal_retry_issue(current_issue, metadata[:worker_host])
+      |> release_issue_claim(issue_id)
+
+    Logger.info(
+      "Promoting sibling continuation issue_id=#{issue_id} next_issue_id=#{sibling_issue.id} next_issue_identifier=#{sibling_issue.identifier} parent_identifier=#{updated_metadata[:parent_identifier] || updated_metadata[:parent_id] || "n/a"}"
+    )
+
+    handle_active_retry(state, sibling_issue, attempt, updated_metadata)
+  end
+
+  defp handle_retry_issue_lookup(:missing, state, issue_id, _attempt, _metadata) do
     Logger.debug("Issue no longer visible, removing claim issue_id=#{issue_id}")
     {:noreply, release_issue_claim(state, issue_id)}
   end
@@ -901,10 +969,10 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_active_retry(state, issue, attempt, metadata) do
-    if retry_candidate_issue?(issue, terminal_state_set()) and
+    if retry_dispatchable_issue?(issue, metadata, terminal_state_set()) and
          dispatch_slots_available?(issue, state) and
          worker_slots_available?(state, metadata[:worker_host]) do
-      {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
+      {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host], metadata)}
     else
       Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
 
@@ -915,6 +983,8 @@ defmodule SymphonyElixir.Orchestrator do
          attempt + 1,
          Map.merge(metadata, %{
            identifier: issue.identifier,
+           parent_id: issue.parent_id || metadata[:parent_id],
+           parent_identifier: issue.parent_identifier || metadata[:parent_identifier],
            error: "no available orchestrator slots"
          })
        )}
@@ -964,6 +1034,41 @@ defmodule SymphonyElixir.Orchestrator do
     metadata[:workspace_path] || Map.get(previous_retry, :workspace_path)
   end
 
+  defp pick_retry_parent_id(previous_retry, metadata) do
+    metadata[:parent_id] || Map.get(previous_retry, :parent_id)
+  end
+
+  defp pick_retry_parent_identifier(previous_retry, metadata) do
+    metadata[:parent_identifier] || Map.get(previous_retry, :parent_identifier)
+  end
+
+  defp maybe_schedule_midturn_parent_continuation(%State{} = state, issue_id, metadata)
+       when is_binary(issue_id) and is_map(metadata) do
+    schedule_issue_retry(state, issue_id, 1, metadata)
+  end
+
+  defp maybe_schedule_midturn_parent_continuation(state, _issue_id, _metadata), do: state
+
+  defp continuation_metadata_from_issue(%State{running: running}, %Issue{id: issue_id} = issue)
+       when is_binary(issue_id) do
+    running_entry = Map.get(running, issue_id, %{})
+    parent_id = issue.parent_id
+
+    if is_binary(parent_id) and parent_id != "" do
+      %{
+        identifier: issue.identifier,
+        delay_type: :continuation,
+        parent_id: parent_id,
+        parent_identifier: issue.parent_identifier,
+        worker_host: Map.get(running_entry, :worker_host),
+        workspace_path: Map.get(running_entry, :workspace_path)
+      }
+    else
+      nil
+    end
+  end
+
+  defp continuation_metadata_from_issue(_state, _issue), do: nil
   defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry
 
   defp maybe_put_runtime_value(running_entry, key, value) when is_map(running_entry) do
@@ -1041,6 +1146,83 @@ defmodule SymphonyElixir.Orchestrator do
         false
     end)
   end
+
+  defp select_retry_issue(issues, issue_id, metadata) when is_list(issues) and is_binary(issue_id) and is_map(metadata) do
+    terminal_states = terminal_state_set()
+    current_issue = find_issue_by_id(issues, issue_id)
+    sibling_issue = find_parent_sibling_issue(issues, issue_id, metadata[:parent_id], terminal_states)
+
+    cond do
+      match?(%Issue{}, current_issue) and retry_candidate_issue?(current_issue, terminal_states) ->
+        {:current, current_issue}
+
+      match?(%Issue{}, sibling_issue) ->
+        {:sibling, current_issue, sibling_issue}
+
+      match?(%Issue{}, current_issue) ->
+        {:current, current_issue}
+
+      true ->
+        :missing
+    end
+  end
+
+  defp select_retry_issue(_issues, _issue_id, _metadata), do: :missing
+
+  defp find_parent_sibling_issue(issues, issue_id, parent_id, terminal_states)
+       when is_list(issues) and is_binary(issue_id) and is_binary(parent_id) do
+    issues
+    |> sort_issues_for_dispatch()
+    |> Enum.find(fn
+      %Issue{id: sibling_id, parent_id: ^parent_id} = issue ->
+        sibling_id != issue_id and continuation_candidate_issue?(issue, terminal_states)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp find_parent_sibling_issue(_issues, _issue_id, _parent_id, _terminal_states), do: nil
+
+  defp continuation_candidate_issue?(
+         %Issue{
+           id: id,
+           identifier: identifier,
+           title: title,
+           state: state_name
+         } = issue,
+         terminal_states
+       )
+       when is_binary(id) and is_binary(identifier) and is_binary(title) and is_binary(state_name) do
+    continuation_routable_to_worker?(issue) and
+      active_issue_state?(state_name, active_state_set()) and
+      !terminal_issue_state?(state_name, terminal_states) and
+      !todo_issue_blocked_by_non_terminal?(issue, terminal_states)
+  end
+
+  defp continuation_candidate_issue?(_issue, _terminal_states), do: false
+
+  defp continuation_routable_to_worker?(%Issue{assigned_to_worker: true}), do: true
+  defp continuation_routable_to_worker?(%Issue{parent_assigned_to_worker: true}), do: true
+  defp continuation_routable_to_worker?(_issue), do: false
+
+  defp maybe_cleanup_terminal_retry_issue(%State{} = state, %Issue{} = issue, worker_host) do
+    if terminal_issue_state?(issue.state, terminal_state_set()) do
+      cleanup_issue_workspace(issue.identifier, worker_host)
+    end
+
+    state
+  end
+
+  defp maybe_cleanup_terminal_retry_issue(%State{} = state, nil, _worker_host), do: state
+
+  defp running_entry_issue_parent_id(%{issue: %Issue{parent_id: parent_id}}), do: parent_id
+  defp running_entry_issue_parent_id(_running_entry), do: nil
+
+  defp running_entry_issue_parent_identifier(%{issue: %Issue{parent_identifier: parent_identifier}}),
+    do: parent_identifier
+
+  defp running_entry_issue_parent_identifier(_running_entry), do: nil
 
   defp find_issue_id_for_ref(running, ref) do
     running
@@ -1307,6 +1489,35 @@ defmodule SymphonyElixir.Orchestrator do
     candidate_issue?(issue, active_state_set(), terminal_states) and
       !todo_issue_blocked_by_non_terminal?(issue, terminal_states)
   end
+
+  defp retry_dispatchable_issue?(%Issue{} = issue, metadata, terminal_states)
+       when is_map(metadata) do
+    retry_candidate_issue?(issue, terminal_states) or
+      continuation_retry_candidate_issue?(issue, metadata, terminal_states)
+  end
+
+  defp retry_dispatchable_issue?(%Issue{} = issue, _metadata, terminal_states) do
+    retry_candidate_issue?(issue, terminal_states)
+  end
+
+  defp continuation_retry_candidate_issue?(%Issue{} = issue, metadata, terminal_states)
+       when is_map(metadata) do
+    retry_parent_matches_issue?(issue, metadata) and
+      continuation_candidate_issue?(issue, terminal_states)
+  end
+
+  defp continuation_retry_candidate_issue?(_issue, _metadata, _terminal_states), do: false
+
+  defp retry_parent_matches_issue?(%Issue{} = issue, metadata) when is_map(metadata) do
+    retry_parent_id = metadata[:parent_id]
+    retry_parent_identifier = metadata[:parent_identifier]
+
+    (is_binary(retry_parent_id) and retry_parent_id != "" and retry_parent_id == issue.parent_id) or
+      (is_binary(retry_parent_identifier) and retry_parent_identifier != "" and
+         retry_parent_identifier == issue.parent_identifier)
+  end
+
+  defp retry_parent_matches_issue?(_issue, _metadata), do: false
 
   defp dispatch_slots_available?(%Issue{} = issue, %State{} = state) do
     available_slots(state) > 0 and state_slots_available?(issue, state.running)

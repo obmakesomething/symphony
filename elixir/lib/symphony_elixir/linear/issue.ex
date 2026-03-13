@@ -13,9 +13,12 @@ defmodule SymphonyElixir.Linear.Issue do
     :branch_name,
     :url,
     :assignee_id,
+    :parent_id,
+    :parent_identifier,
     blocked_by: [],
     labels: [],
     assigned_to_worker: true,
+    parent_assigned_to_worker: false,
     created_at: nil,
     updated_at: nil
   ]
@@ -30,8 +33,11 @@ defmodule SymphonyElixir.Linear.Issue do
           branch_name: String.t() | nil,
           url: String.t() | nil,
           assignee_id: String.t() | nil,
+          parent_id: String.t() | nil,
+          parent_identifier: String.t() | nil,
           labels: [String.t()],
           assigned_to_worker: boolean(),
+          parent_assigned_to_worker: boolean(),
           created_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }

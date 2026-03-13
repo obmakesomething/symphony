@@ -428,6 +428,88 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "non-active mid-turn transition schedules parent-aware continuation retry" do
+    issue_id = "issue-midturn-review"
+    ref = make_ref()
+    orchestrator_name = Module.concat(__MODULE__, :MidturnContinuationOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    worker_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    on_exit(fn ->
+      if Process.alive?(worker_pid) do
+        Process.exit(worker_pid, :normal)
+      end
+
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    initial_state = :sys.get_state(pid)
+
+    running_entry = %{
+      pid: worker_pid,
+      ref: ref,
+      identifier: "OB-971",
+      worker_host: "worker-a",
+      workspace_path: "/tmp/ob-971",
+      issue: %Issue{
+        id: issue_id,
+        identifier: "OB-971",
+        state: "In Progress",
+        parent_id: "parent-1",
+        parent_identifier: "OB-969"
+      },
+      started_at: DateTime.utc_now()
+    }
+
+    :sys.replace_state(pid, fn _ ->
+      initial_state
+      |> Map.put(:running, %{issue_id => running_entry})
+      |> Map.put(:claimed, MapSet.new([issue_id]))
+      |> Map.put(:retry_attempts, %{})
+    end)
+
+    updated_state =
+      Orchestrator.reconcile_issue_states_for_test(
+        [
+          %Issue{
+            id: issue_id,
+            identifier: "OB-971",
+            title: "Mid-turn review",
+            state: "In Review",
+            assigned_to_worker: true,
+            parent_id: "parent-1",
+            parent_identifier: "OB-969",
+            parent_assigned_to_worker: true
+          }
+        ],
+        :sys.get_state(pid)
+      )
+
+    refute Map.has_key?(updated_state.running, issue_id)
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    refute Process.alive?(worker_pid)
+
+    assert %{
+             attempt: 1,
+             identifier: "OB-971",
+             parent_id: "parent-1",
+             parent_identifier: "OB-969",
+             worker_host: "worker-a",
+             workspace_path: "/tmp/ob-971",
+             due_at_ms: due_at_ms
+           } = updated_state.retry_attempts[issue_id]
+
+    assert_due_in_range(due_at_ms, 200, 1_100)
+  end
+
   test "reconcile updates running issue state for active issues" do
     issue_id = "issue-3"
 
@@ -552,6 +634,91 @@ defmodule SymphonyElixir.CoreTest do
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
     assert_due_in_range(due_at_ms, 500, 1_100)
+  end
+
+  test "promoted sibling stays dispatchable on later continuation retries" do
+    sibling_issue = %Issue{
+      id: "child-2",
+      identifier: "OB-952",
+      title: "Next sibling",
+      state: "Todo",
+      assigned_to_worker: false,
+      parent_id: "parent-1",
+      parent_identifier: "OB-950",
+      parent_assigned_to_worker: true
+    }
+
+    continuation_metadata = %{
+      parent_id: "parent-1",
+      parent_identifier: "OB-950"
+    }
+
+    refute Orchestrator.retry_dispatchable_issue_for_test(sibling_issue, %{})
+
+    assert Orchestrator.retry_dispatchable_issue_for_test(
+             sibling_issue,
+             continuation_metadata
+           )
+
+    assert {:ok, ^sibling_issue} =
+             Orchestrator.revalidate_issue_for_dispatch_for_test(
+               sibling_issue,
+               fn [_issue_id] -> {:ok, [sibling_issue]} end,
+               continuation_metadata
+             )
+  end
+
+  test "running continuation sibling stays active while parent routing still matches" do
+    issue_id = "child-2"
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "OB-978",
+          issue: %Issue{
+            id: issue_id,
+            identifier: "OB-978",
+            state: "In Progress",
+            assigned_to_worker: false,
+            parent_id: "parent-1",
+            parent_identifier: "OB-976",
+            parent_assigned_to_worker: true
+          },
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "OB-978",
+      state: "In Progress",
+      title: "Continuation sibling",
+      description: "Should keep running after promotion",
+      labels: [],
+      assigned_to_worker: false,
+      parent_id: "parent-1",
+      parent_identifier: "OB-976",
+      parent_assigned_to_worker: true
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+    assert Map.has_key?(updated_state.running, issue_id)
+    assert MapSet.member?(updated_state.claimed, issue_id)
+    assert Process.alive?(agent_pid)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do

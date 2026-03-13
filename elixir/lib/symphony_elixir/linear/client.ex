@@ -26,6 +26,13 @@ defmodule SymphonyElixir.Linear.Client do
         assignee {
           id
         }
+        parent {
+          id
+          identifier
+          assignee {
+            id
+          }
+        }
         labels {
           nodes {
             name
@@ -70,6 +77,13 @@ defmodule SymphonyElixir.Linear.Client do
         url
         assignee {
           id
+        }
+        parent {
+          id
+          identifier
+          assignee {
+            id
+          }
         }
         labels {
           nodes {
@@ -447,6 +461,7 @@ defmodule SymphonyElixir.Linear.Client do
 
   defp normalize_issue(issue, assignee_filter) when is_map(issue) do
     assignee = issue["assignee"]
+    parent = issue["parent"]
 
     %Issue{
       id: issue["id"],
@@ -458,9 +473,12 @@ defmodule SymphonyElixir.Linear.Client do
       branch_name: issue["branchName"],
       url: issue["url"],
       assignee_id: assignee_field(assignee, "id"),
+      parent_id: parent_field(parent, "id"),
+      parent_identifier: parent_field(parent, "identifier"),
       blocked_by: extract_blockers(issue),
       labels: extract_labels(issue),
       assigned_to_worker: assigned_to_worker?(assignee, assignee_filter),
+      parent_assigned_to_worker: parent_assigned_to_worker?(parent, assignee_filter),
       created_at: parse_datetime(issue["createdAt"]),
       updated_at: parse_datetime(issue["updatedAt"])
     }
@@ -470,6 +488,15 @@ defmodule SymphonyElixir.Linear.Client do
 
   defp assignee_field(%{} = assignee, field) when is_binary(field), do: assignee[field]
   defp assignee_field(_assignee, _field), do: nil
+
+  defp parent_field(%{} = parent, field) when is_binary(field), do: parent[field]
+  defp parent_field(_parent, _field), do: nil
+
+  defp parent_assigned_to_worker?(%{} = parent, assignee_filter) do
+    assigned_to_worker?(parent_field(parent, "assignee"), assignee_filter)
+  end
+
+  defp parent_assigned_to_worker?(_parent, _assignee_filter), do: false
 
   defp assigned_to_worker?(_assignee, nil), do: true
 
