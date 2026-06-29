@@ -600,11 +600,73 @@ defmodule SymphonyElixir.Orchestrator do
        )
        when is_binary(id) and is_binary(identifier) and is_binary(title) and is_binary(state_name) do
     issue_routable_to_worker?(issue) and
+      issue_matches_tracker_rules?(issue) and
       active_issue_state?(state_name, active_states) and
       !terminal_issue_state?(state_name, terminal_states)
   end
 
   defp candidate_issue?(_issue, _active_states, _terminal_states), do: false
+
+  defp issue_matches_tracker_rules?(%Issue{} = issue) do
+    tracker = Config.settings!().tracker
+    issue_labels = issue_label_set(issue.labels)
+    required_labels = configured_label_set(tracker.required_labels)
+    excluded_labels = configured_label_set(tracker.excluded_labels)
+    excluded_text_terms = configured_text_terms(tracker.excluded_text_terms)
+
+    required_labels_present?(issue_labels, required_labels) and
+      not excluded_labels_present?(issue_labels, excluded_labels) and
+      not excluded_text_term_present?(issue, excluded_text_terms)
+  end
+
+  defp issue_matches_tracker_rules?(_issue), do: false
+
+  defp required_labels_present?(_issue_labels, required_labels) when map_size(required_labels) == 0, do: true
+  defp required_labels_present?(issue_labels, required_labels), do: MapSet.subset?(required_labels, issue_labels)
+
+  defp excluded_labels_present?(_issue_labels, excluded_labels) when map_size(excluded_labels) == 0, do: false
+  defp excluded_labels_present?(issue_labels, excluded_labels), do: not MapSet.disjoint?(issue_labels, excluded_labels)
+
+  defp excluded_text_term_present?(_issue, []), do: false
+
+  defp excluded_text_term_present?(%Issue{title: title, description: description}, excluded_text_terms) do
+    haystack =
+      [title, description]
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&String.downcase/1)
+      |> Enum.join("\n")
+
+    Enum.any?(excluded_text_terms, &String.contains?(haystack, &1))
+  end
+
+  defp configured_label_set(labels) when is_list(labels) do
+    labels
+    |> Enum.map(&normalize_issue_label/1)
+    |> Enum.reject(&(&1 == ""))
+    |> MapSet.new()
+  end
+
+  defp configured_label_set(_labels), do: MapSet.new()
+
+  defp issue_label_set(labels) when is_list(labels) do
+    labels
+    |> Enum.map(&normalize_issue_label/1)
+    |> Enum.reject(&(&1 == ""))
+    |> MapSet.new()
+  end
+
+  defp issue_label_set(_labels), do: MapSet.new()
+
+  defp configured_text_terms(terms) when is_list(terms) do
+    terms
+    |> Enum.map(fn
+      term when is_binary(term) -> String.downcase(String.trim(term))
+      _ -> ""
+    end)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp configured_text_terms(_terms), do: []
 
   defp issue_routable_to_worker?(%Issue{assigned_to_worker: assigned_to_worker})
        when is_boolean(assigned_to_worker),
@@ -642,6 +704,12 @@ defmodule SymphonyElixir.Orchestrator do
   defp normalize_issue_state(state_name) when is_binary(state_name) do
     String.downcase(String.trim(state_name))
   end
+
+  defp normalize_issue_label(label) when is_binary(label) do
+    String.downcase(String.trim(label))
+  end
+
+  defp normalize_issue_label(_label), do: ""
 
   defp terminal_state_set do
     Config.settings!().tracker.terminal_states

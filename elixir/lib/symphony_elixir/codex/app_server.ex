@@ -366,8 +366,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     case Jason.decode(payload_string) do
       {:ok, %{"method" => "turn/completed"} = payload} ->
-        emit_turn_event(on_message, :turn_completed, payload, payload_string, port, payload)
-        {:ok, :turn_completed}
+        handle_turn_completed_event(on_message, payload, payload_string, port)
 
       {:ok, %{"method" => "turn/failed", "params" => _} = payload} ->
         emit_turn_event(
@@ -437,6 +436,88 @@ defmodule SymphonyElixir.Codex.AppServer do
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
     end
   end
+
+  defp handle_turn_completed_event(on_message, payload, payload_string, port) do
+    case turn_completion_outcome(payload) do
+      {:ok, details} ->
+        emit_turn_event(on_message, :turn_completed, payload, payload_string, port, details)
+        {:ok, :turn_completed}
+
+      {:error, :turn_failed, details, normalized_payload} ->
+        emit_turn_event(on_message, :turn_failed, normalized_payload, payload_string, port, details)
+        {:error, {:turn_failed, details}}
+
+      {:error, :turn_cancelled, details, normalized_payload} ->
+        emit_turn_event(on_message, :turn_cancelled, normalized_payload, payload_string, port, details)
+        {:error, {:turn_cancelled, details}}
+    end
+  end
+
+  defp turn_completion_outcome(payload) when is_map(payload) do
+    details =
+      Map.get(payload, "params") ||
+        payload
+
+    turn_details =
+      get_in(payload, ["params", "turn"])
+
+    status =
+      turn_details
+      |> turn_status()
+
+    case status do
+      nil ->
+        {:ok, details}
+
+      "completed" ->
+        {:ok, details}
+
+      "cancelled" ->
+        normalized_payload = %{"method" => "turn/cancelled", "params" => turn_details || details}
+        {:error, :turn_cancelled, turn_details || details, normalized_payload}
+
+      "failed" ->
+        failure_details = normalize_turn_failure_details(turn_details, details)
+        normalized_payload = %{"method" => "turn/failed", "params" => failure_details}
+        {:error, :turn_failed, failure_details, normalized_payload}
+
+      other ->
+        failure_details =
+          normalize_turn_failure_details(turn_details, details)
+          |> Map.put_new("status", other)
+
+        normalized_payload = %{"method" => "turn/failed", "params" => failure_details}
+        {:error, :turn_failed, failure_details, normalized_payload}
+    end
+  end
+
+  defp turn_completion_outcome(_payload), do: {:ok, %{}}
+
+  defp turn_status(%{"status" => status}) when is_binary(status), do: status
+  defp turn_status(%{status: status}) when is_binary(status), do: status
+  defp turn_status(_details), do: nil
+
+  defp normalize_turn_failure_details(turn_details, fallback_details)
+       when is_map(turn_details) and is_map(fallback_details) do
+    turn_details
+    |> Map.put_new("status", "failed")
+    |> Map.put_new("error", Map.get(fallback_details, "error"))
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp normalize_turn_failure_details(turn_details, _fallback_details) when is_map(turn_details) do
+    turn_details
+    |> Map.put_new("status", "failed")
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp normalize_turn_failure_details(_turn_details, fallback_details) when is_map(fallback_details) do
+    fallback_details
+    |> Map.put_new("status", "failed")
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp normalize_turn_failure_details(_turn_details, _fallback_details), do: %{"status" => "failed"}
 
   defp emit_turn_event(on_message, event, payload, payload_string, port, payload_details) do
     emit_message(

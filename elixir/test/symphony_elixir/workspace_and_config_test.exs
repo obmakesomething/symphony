@@ -429,6 +429,43 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert_receive {:fetch_issue_states_page, ^query, %{ids: ^second_batch_ids, first: 5, relationFirst: 50}}
   end
 
+  test "linear client fetches candidate issues by team key when project slug is absent" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: nil,
+      tracker_team_key: "OB"
+    )
+
+    graphql_fun = fn query, variables ->
+      send(self(), {:fetch_candidate_issues_page, query, variables})
+
+      {:ok,
+       %{
+         "data" => %{
+           "issues" => %{
+             "nodes" => [
+               %{
+                 "id" => "issue-team-1",
+                 "identifier" => "OB-1114",
+                 "title" => "Team scoped issue",
+                 "description" => "Verify team key routing",
+                 "priority" => 2,
+                 "state" => %{"name" => "Todo"},
+                 "labels" => %{"nodes" => [%{"name" => "exec:auto"}, %{"name" => "exec:smoke"}]},
+                 "inverseRelations" => %{"nodes" => []}
+               }
+             ],
+             "pageInfo" => %{"hasNextPage" => false, "endCursor" => nil}
+           }
+         }
+       }}
+    end
+
+    assert {:ok, [%Issue{id: "issue-team-1"}]} = Client.fetch_candidate_issues_for_test(graphql_fun)
+
+    assert_receive {:fetch_candidate_issues_page, query, %{teamKey: "OB", stateNames: ["Todo", "In Progress"]}}
+    assert query =~ "SymphonyLinearTeamPoll"
+  end
+
   test "linear client logs response bodies for non-200 graphql responses" do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
