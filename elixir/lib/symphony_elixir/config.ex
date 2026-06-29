@@ -8,6 +8,9 @@ defmodule SymphonyElixir.Config do
 
   @default_active_states ["Todo", "In Progress"]
   @default_terminal_states ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+  @default_required_labels []
+  @default_excluded_labels []
+  @default_excluded_text_terms []
   @default_linear_endpoint "https://api.linear.app/graphql"
   @default_prompt_template """
   You are working on a Linear issue.
@@ -53,6 +56,7 @@ defmodule SymphonyElixir.Config do
                                  endpoint: [type: :string, default: @default_linear_endpoint],
                                  api_key: [type: {:or, [:string, nil]}, default: nil],
                                  project_slug: [type: {:or, [:string, nil]}, default: nil],
+                                 team_key: [type: {:or, [:string, nil]}, default: nil],
                                  assignee: [type: {:or, [:string, nil]}, default: nil],
                                  active_states: [
                                    type: {:list, :string},
@@ -61,6 +65,18 @@ defmodule SymphonyElixir.Config do
                                  terminal_states: [
                                    type: {:list, :string},
                                    default: @default_terminal_states
+                                 ],
+                                 required_labels: [
+                                   type: {:list, :string},
+                                   default: @default_required_labels
+                                 ],
+                                 excluded_labels: [
+                                   type: {:list, :string},
+                                   default: @default_excluded_labels
+                                 ],
+                                 excluded_text_terms: [
+                                   type: {:list, :string},
+                                   default: @default_excluded_text_terms
                                  ]
                                ]
                              ],
@@ -201,6 +217,11 @@ defmodule SymphonyElixir.Config do
     get_in(validated_workflow_options(), [:tracker, :project_slug])
   end
 
+  @spec linear_team_key() :: String.t() | nil
+  def linear_team_key do
+    get_in(validated_workflow_options(), [:tracker, :team_key])
+  end
+
   @spec linear_assignee() :: String.t() | nil
   def linear_assignee do
     validated_workflow_options()
@@ -217,6 +238,30 @@ defmodule SymphonyElixir.Config do
   @spec linear_terminal_states() :: [String.t()]
   def linear_terminal_states do
     get_in(validated_workflow_options(), [:tracker, :terminal_states])
+  end
+
+  @spec linear_required_labels() :: [String.t()]
+  def linear_required_labels do
+    get_in(validated_workflow_options(), [:tracker, :required_labels])
+  end
+
+  @spec linear_excluded_labels() :: [String.t()]
+  def linear_excluded_labels do
+    get_in(validated_workflow_options(), [:tracker, :excluded_labels])
+  end
+
+  @spec linear_excluded_text_terms() :: [String.t()]
+  def linear_excluded_text_terms do
+    get_in(validated_workflow_options(), [:tracker, :excluded_text_terms])
+  end
+
+  @spec linear_scope() :: {:project, String.t()} | {:team, String.t()} | nil
+  def linear_scope do
+    cond do
+      is_binary(linear_project_slug()) -> {:project, linear_project_slug()}
+      is_binary(linear_team_key()) -> {:team, linear_team_key()}
+      true -> nil
+    end
   end
 
   @spec poll_interval_ms() :: pos_integer()
@@ -366,7 +411,7 @@ defmodule SymphonyElixir.Config do
     with {:ok, _workflow} <- current_workflow(),
          :ok <- require_tracker_kind(),
          :ok <- require_linear_token(),
-         :ok <- require_linear_project(),
+         :ok <- require_linear_scope(),
          :ok <- require_valid_codex_runtime_settings() do
       require_codex_command()
     end
@@ -409,13 +454,12 @@ defmodule SymphonyElixir.Config do
     end
   end
 
-  defp require_linear_project do
+  defp require_linear_scope do
     case tracker_kind() do
       "linear" ->
-        if is_binary(linear_project_slug()) do
-          :ok
-        else
-          {:error, :missing_linear_project_slug}
+        case linear_scope() do
+          {_, _value} -> :ok
+          nil -> {:error, :missing_linear_scope}
         end
 
       _ ->
@@ -463,8 +507,13 @@ defmodule SymphonyElixir.Config do
     |> put_if_present(:endpoint, scalar_string_value(Map.get(section, "endpoint")))
     |> put_if_present(:api_key, binary_value(Map.get(section, "api_key"), allow_empty: true))
     |> put_if_present(:project_slug, scalar_string_value(Map.get(section, "project_slug")))
+    |> put_if_present(:team_key, scalar_string_value(Map.get(section, "team_key")))
+    |> put_if_present(:assignee, scalar_string_value(Map.get(section, "assignee")))
     |> put_if_present(:active_states, csv_value(Map.get(section, "active_states")))
     |> put_if_present(:terminal_states, csv_value(Map.get(section, "terminal_states")))
+    |> put_if_present(:required_labels, csv_value(Map.get(section, "required_labels")))
+    |> put_if_present(:excluded_labels, csv_value(Map.get(section, "excluded_labels")))
+    |> put_if_present(:excluded_text_terms, csv_value(Map.get(section, "excluded_text_terms")))
   end
 
   defp extract_polling_options(section) do

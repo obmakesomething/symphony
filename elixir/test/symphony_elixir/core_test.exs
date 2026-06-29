@@ -37,7 +37,16 @@ defmodule SymphonyElixir.CoreTest do
       tracker_project_slug: nil
     )
 
-    assert {:error, :missing_linear_project_slug} = Config.validate!()
+    assert {:error, :missing_linear_scope} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: nil,
+      tracker_team_key: "OB",
+      codex_command: "/bin/sh app-server"
+    )
+
+    assert Config.linear_scope() == {:team, "OB"}
+    assert :ok = Config.validate!()
 
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_project_slug: "project",
@@ -82,7 +91,7 @@ defmodule SymphonyElixir.CoreTest do
     tracker = Map.get(config, "tracker", %{})
     assert is_map(tracker)
     assert Map.get(tracker, "kind") == "linear"
-    assert is_binary(Map.get(tracker, "project_slug"))
+    assert is_binary(Map.get(tracker, "project_slug")) or is_binary(Map.get(tracker, "team_key"))
     assert is_list(Map.get(tracker, "active_states"))
     assert is_list(Map.get(tracker, "terminal_states"))
 
@@ -113,6 +122,7 @@ defmodule SymphonyElixir.CoreTest do
 
     assert Config.linear_api_token() == env_api_key
     assert Config.linear_project_slug() == "project"
+    assert Config.linear_scope() == {:project, "project"}
     assert :ok = Config.validate!()
   end
 

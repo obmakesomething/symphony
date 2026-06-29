@@ -30,7 +30,10 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       title: "Snapshot test",
       description: "Capture codex state",
       state: "In Progress",
-      url: "https://example.org/issues/MT-188"
+      url: "https://example.org/issues/MT-188",
+      priority: 2,
+      labels: ["backend", "infra"],
+      branch_name: "feat/snapshot-test"
     }
 
     orchestrator_name = Module.concat(__MODULE__, :SnapshotOrchestrator)
@@ -90,6 +93,11 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
     assert snapshot_entry.issue_id == issue_id
+    assert snapshot_entry.title == "Snapshot test"
+    assert snapshot_entry.url == "https://example.org/issues/MT-188"
+    assert snapshot_entry.priority == 2
+    assert snapshot_entry.labels == ["backend", "infra"]
+    assert snapshot_entry.branch_name == "feat/snapshot-test"
     assert snapshot_entry.session_id == "thread-live-turn-live"
     assert snapshot_entry.turn_count == 1
     assert snapshot_entry.last_codex_timestamp == now
@@ -751,6 +759,104 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert due_in_ms > 0
   end
 
+  test "orchestrator snapshot includes blocked auto and human waiting observed queues" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      tracker_project_slug: nil,
+      tracker_team_key: "OB",
+      tracker_required_labels: ["exec:auto"],
+      tracker_excluded_labels: ["exec:manual", "channel:manual", "mode:manual", "mode:offline"],
+      tracker_excluded_text_terms: ["manual", "offline"],
+      poll_interval_ms: 50
+    )
+
+    Application.put_env(
+      :symphony_elixir,
+      :memory_tracker_issues,
+      [
+        %Issue{
+          id: "issue-blocked-auto",
+          identifier: "OB-828",
+          title: "J1 | A30 | Monitor response and classify outcome",
+          description: "Auto follow-up after manual submission",
+          priority: 2,
+          state: "Todo",
+          url: "https://linear.app/issue/OB-828",
+          labels: ["exec:auto", "lane:follow"],
+          blocked_by: [%{id: "issue-manual", identifier: "OB-827", state: "Waiting"}]
+        },
+        %Issue{
+          id: "issue-human-waiting",
+          identifier: "OB-827",
+          title: "J1 | A20 | Manual submit via official path",
+          description: "Official submission path",
+          priority: 1,
+          state: "Waiting",
+          url: "https://linear.app/issue/OB-827",
+          labels: ["step:40", "lane:now"]
+        },
+        %Issue{
+          id: "issue-parent-structural",
+          identifier: "OB-760",
+          title: "J1 | Parent issue",
+          description: "Done when: step:40 manual submit is complete",
+          priority: 1,
+          state: "Waiting",
+          url: "https://linear.app/issue/OB-760",
+          labels: ["stage:needs_review"]
+        },
+        %Issue{
+          id: "issue-ready-auto",
+          identifier: "OB-900",
+          title: "Ready auto issue",
+          description: "Should stay out of blocked auto queue",
+          priority: 3,
+          state: "Todo",
+          url: "https://linear.app/issue/OB-900",
+          labels: ["exec:auto"],
+          blocked_by: []
+        }
+      ]
+    )
+
+    orchestrator_name = Module.concat(__MODULE__, :ObservedQueuesOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    snapshot =
+      wait_for_snapshot(
+        pid,
+        fn
+          %{blocked_auto: [_], human_waiting: [_]} -> true
+          _ -> false
+        end,
+        1_000
+      )
+
+    assert [
+             %{
+               issue_identifier: "OB-828",
+               state: "Todo",
+               reason: "Blocked by OB-827 (Waiting)",
+               blocked_by: [%{identifier: "OB-827", state: "Waiting"}]
+             }
+           ] = snapshot.blocked_auto
+
+    assert [
+             %{
+               issue_identifier: "OB-827",
+               state: "Waiting",
+               reason: "step:40",
+               blocked_by: []
+             }
+           ] = snapshot.human_waiting
+  end
+
   test "orchestrator snapshot includes poll countdown and checking status" do
     orchestrator_name = Module.concat(__MODULE__, :PollingSnapshotOrchestrator)
     {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
@@ -969,7 +1075,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     refute rendered =~ "Timestamp:"
   end
 
-  test "status dashboard renders linear project link in header" do
+  test "status dashboard renders linear project scope in header" do
     snapshot_data =
       {:ok,
        %{
@@ -981,6 +1087,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     rendered = StatusDashboard.format_snapshot_content_for_test(snapshot_data, 0.0)
 
+    assert rendered =~ "│ Scope:"
     assert rendered =~ "https://linear.app/project/project/issues"
     refute rendered =~ "Dashboard:"
   end
@@ -1009,10 +1116,31 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     rendered = StatusDashboard.format_snapshot_content_for_test(snapshot_data, 0.0)
 
-    assert rendered =~ "│ Project:"
+    assert rendered =~ "│ Scope:"
     assert rendered =~ "https://linear.app/project/project/issues"
     assert rendered =~ "│ Dashboard:"
     assert rendered =~ "http://127.0.0.1:4000/"
+  end
+
+  test "status dashboard renders team scope when tracker uses team key" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: nil,
+      tracker_team_key: "OB"
+    )
+
+    snapshot_data =
+      {:ok,
+       %{
+         running: [],
+         retrying: [],
+         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         rate_limits: nil
+       }}
+
+    rendered = StatusDashboard.format_snapshot_content_for_test(snapshot_data, 0.0)
+
+    assert rendered =~ "│ Scope:"
+    assert rendered =~ "team:OB"
   end
 
   test "status dashboard prefers the bound server port and normalizes wildcard hosts" do

@@ -170,7 +170,11 @@ defmodule SymphonyElixir.Workspace do
 
     task =
       Task.async(fn ->
-        System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
+        System.cmd("sh", ["-lc", command],
+          cd: workspace,
+          stderr_to_stdout: true,
+          env: hook_env(issue_context)
+        )
       end)
 
     case Task.yield(task, timeout_ms) do
@@ -255,10 +259,16 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp issue_context(%{id: issue_id, identifier: identifier}) do
+  defp issue_context(%{} = issue) do
     %{
-      issue_id: issue_id,
-      issue_identifier: identifier || "issue"
+      issue_id: issue_field(issue, :id),
+      issue_identifier: issue_field(issue, :identifier) || "issue",
+      issue_title: issue_field(issue, :title),
+      issue_description: issue_field(issue, :description),
+      issue_url: issue_field(issue, :url),
+      issue_branch_name: issue_field(issue, :branch_name) || issue_field(issue, :branchName),
+      issue_state: issue_field(issue, :state),
+      issue_labels: normalize_issue_labels(issue_field(issue, :labels))
     }
   end
 
@@ -275,6 +285,41 @@ defmodule SymphonyElixir.Workspace do
       issue_identifier: "issue"
     }
   end
+
+  defp hook_env(issue_context) when is_map(issue_context) do
+    labels = Map.get(issue_context, :issue_labels, [])
+
+    [
+      {"SYMPHONY_ISSUE_ID", env_value(Map.get(issue_context, :issue_id))},
+      {"SYMPHONY_ISSUE_IDENTIFIER", env_value(Map.get(issue_context, :issue_identifier))},
+      {"SYMPHONY_ISSUE_TITLE", env_value(Map.get(issue_context, :issue_title))},
+      {"SYMPHONY_ISSUE_DESCRIPTION", env_value(Map.get(issue_context, :issue_description))},
+      {"SYMPHONY_ISSUE_URL", env_value(Map.get(issue_context, :issue_url))},
+      {"SYMPHONY_ISSUE_BRANCH_NAME", env_value(Map.get(issue_context, :issue_branch_name))},
+      {"SYMPHONY_ISSUE_STATE", env_value(Map.get(issue_context, :issue_state))},
+      {"SYMPHONY_ISSUE_LABELS", Enum.join(labels, ",")},
+      {"SYMPHONY_ISSUE_LABELS_JSON", Jason.encode!(labels)}
+    ]
+  end
+
+  defp issue_field(issue, key) when is_map(issue) do
+    Map.get(issue, key) || Map.get(issue, Atom.to_string(key))
+  end
+
+  defp normalize_issue_labels(labels) when is_list(labels) do
+    labels
+    |> Enum.map(fn
+      value when is_binary(value) -> value
+      value when is_atom(value) -> Atom.to_string(value)
+      value -> to_string(value)
+    end)
+  end
+
+  defp normalize_issue_labels(_labels), do: []
+
+  defp env_value(nil), do: ""
+  defp env_value(value) when is_binary(value), do: value
+  defp env_value(value), do: to_string(value)
 
   defp issue_log_context(%{issue_id: issue_id, issue_identifier: issue_identifier}) do
     "issue_id=#{issue_id || "n/a"} issue_identifier=#{issue_identifier || "issue"}"

@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, ObservedQueues, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -35,6 +35,7 @@ defmodule SymphonyElixir.Orchestrator do
       completed: MapSet.new(),
       claimed: MapSet.new(),
       retry_attempts: %{},
+      observed_queues: ObservedQueues.empty(),
       codex_totals: nil,
       codex_rate_limits: nil
     ]
@@ -77,7 +78,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   def handle_info(:run_poll_cycle, state) do
     state = refresh_runtime_config(state)
-    state = maybe_dispatch(state)
+    state = state |> refresh_observed_queues() |> maybe_dispatch()
     now_ms = System.monotonic_time(:millisecond)
     next_poll_due_at_ms = now_ms + state.poll_interval_ms
     :ok = schedule_tick(state.poll_interval_ms)
@@ -104,14 +105,37 @@ defmodule SymphonyElixir.Orchestrator do
         state =
           case reason do
             :normal ->
-              Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+              if suspicious_zero_token_completion?(running_entry) do
+                Logger.warning(
+                  "Agent task completed for issue_id=#{issue_id} session_id=#{session_id} without observable Codex token usage; scheduling guarded retry instead of continuation"
+                )
 
-              state
-              |> complete_issue(issue_id)
-              |> schedule_issue_retry(issue_id, 1, %{
-                identifier: running_entry.identifier,
-                delay_type: :continuation
-              })
+                next_attempt = next_retry_attempt_from_running(running_entry)
+
+                schedule_issue_retry(state, issue_id, next_attempt, %{
+                  identifier: running_entry.identifier,
+                  title: running_entry.issue.title,
+                  url: running_entry.issue.url,
+                  priority: running_entry.issue.priority,
+                  labels: running_entry.issue.labels,
+                  branch_name: running_entry.issue.branch_name,
+                  error: "agent completed without observable Codex output"
+                })
+              else
+                Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+
+                state
+                |> complete_issue(issue_id)
+                |> schedule_issue_retry(issue_id, 1, %{
+                  identifier: running_entry.identifier,
+                  title: running_entry.issue.title,
+                  url: running_entry.issue.url,
+                  priority: running_entry.issue.priority,
+                  labels: running_entry.issue.labels,
+                  branch_name: running_entry.issue.branch_name,
+                  delay_type: :continuation
+                })
+              end
 
             _ ->
               Logger.warning("Agent task exited for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}; scheduling retry")
@@ -120,6 +144,11 @@ defmodule SymphonyElixir.Orchestrator do
 
               schedule_issue_retry(state, issue_id, next_attempt, %{
                 identifier: running_entry.identifier,
+                title: running_entry.issue.title,
+                url: running_entry.issue.url,
+                priority: running_entry.issue.priority,
+                labels: running_entry.issue.labels,
+                branch_name: running_entry.issue.branch_name,
                 error: "agent exited: #{inspect(reason)}"
               })
           end
@@ -182,8 +211,8 @@ defmodule SymphonyElixir.Orchestrator do
         Logger.error("Linear API token missing in WORKFLOW.md")
         state
 
-      {:error, :missing_linear_project_slug} ->
-        Logger.error("Linear project slug missing in WORKFLOW.md")
+      {:error, :missing_linear_scope} ->
+        Logger.error("Linear scope missing in WORKFLOW.md; configure tracker.project_slug or tracker.team_key")
         state
 
       {:error, :missing_tracker_kind} ->
@@ -398,6 +427,11 @@ defmodule SymphonyElixir.Orchestrator do
       |> terminate_running_issue(issue_id, false)
       |> schedule_issue_retry(issue_id, next_attempt, %{
         identifier: identifier,
+        title: running_entry.issue.title,
+        url: running_entry.issue.url,
+        priority: running_entry.issue.priority,
+        labels: running_entry.issue.labels,
+        branch_name: running_entry.issue.branch_name,
         error: "stalled for #{elapsed_ms}ms without codex activity"
       })
     else
@@ -641,6 +675,11 @@ defmodule SymphonyElixir.Orchestrator do
 
         schedule_issue_retry(state, issue.id, next_attempt, %{
           identifier: issue.identifier,
+          title: issue.title,
+          url: issue.url,
+          priority: issue.priority,
+          labels: issue.labels,
+          branch_name: issue.branch_name,
           error: "failed to spawn agent: #{inspect(reason)}"
         })
     end
@@ -683,6 +722,11 @@ defmodule SymphonyElixir.Orchestrator do
     due_at_ms = System.monotonic_time(:millisecond) + delay_ms
     identifier = pick_retry_identifier(issue_id, previous_retry, metadata)
     error = pick_retry_error(previous_retry, metadata)
+    title = pick_retry_field(previous_retry, metadata, :title)
+    url = pick_retry_field(previous_retry, metadata, :url)
+    priority = pick_retry_field(previous_retry, metadata, :priority)
+    labels = pick_retry_labels(previous_retry, metadata)
+    branch_name = pick_retry_field(previous_retry, metadata, :branch_name)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -702,6 +746,11 @@ defmodule SymphonyElixir.Orchestrator do
             timer_ref: timer_ref,
             due_at_ms: due_at_ms,
             identifier: identifier,
+            title: title,
+            url: url,
+            priority: priority,
+            labels: labels,
+            branch_name: branch_name,
             error: error
           })
     }
@@ -712,6 +761,11 @@ defmodule SymphonyElixir.Orchestrator do
       %{attempt: attempt} = retry_entry ->
         metadata = %{
           identifier: Map.get(retry_entry, :identifier),
+          title: Map.get(retry_entry, :title),
+          url: Map.get(retry_entry, :url),
+          priority: Map.get(retry_entry, :priority),
+          labels: Map.get(retry_entry, :labels),
+          branch_name: Map.get(retry_entry, :branch_name),
           error: Map.get(retry_entry, :error)
         }
 
@@ -808,6 +862,11 @@ defmodule SymphonyElixir.Orchestrator do
          attempt + 1,
          Map.merge(metadata, %{
            identifier: issue.identifier,
+           title: issue.title,
+           url: issue.url,
+           priority: issue.priority,
+           labels: issue.labels,
+           branch_name: issue.branch_name,
            error: "no available orchestrator slots"
          })
        )}
@@ -820,10 +879,16 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp retry_delay(attempt, metadata) when is_integer(attempt) and attempt > 0 and is_map(metadata) do
     if metadata[:delay_type] == :continuation and attempt == 1 do
-      @continuation_retry_delay_ms
+      continuation_retry_delay_ms()
     else
       failure_retry_delay(attempt)
     end
+  end
+
+  defp continuation_retry_delay_ms do
+    Config.poll_interval_ms()
+    |> max(@continuation_retry_delay_ms)
+    |> min(Config.max_retry_backoff_ms())
   end
 
   defp failure_retry_delay(attempt) do
@@ -841,12 +906,31 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
+  defp suspicious_zero_token_completion?(running_entry) when is_map(running_entry) do
+    Map.get(running_entry, :last_codex_event) == :turn_completed and
+      Map.get(running_entry, :turn_count, 0) > 0 and
+      Map.get(running_entry, :codex_total_tokens, 0) == 0
+  end
+
+  defp suspicious_zero_token_completion?(_running_entry), do: false
+
   defp pick_retry_identifier(issue_id, previous_retry, metadata) do
     metadata[:identifier] || Map.get(previous_retry, :identifier) || issue_id
   end
 
   defp pick_retry_error(previous_retry, metadata) do
     metadata[:error] || Map.get(previous_retry, :error)
+  end
+
+  defp pick_retry_field(previous_retry, metadata, key) when is_atom(key) do
+    Map.get(metadata, key) || Map.get(previous_retry, key)
+  end
+
+  defp pick_retry_labels(previous_retry, metadata) do
+    case Map.get(metadata, :labels) do
+      labels when is_list(labels) -> labels
+      _ -> Map.get(previous_retry, :labels, [])
+    end
   end
 
   defp find_issue_by_id(issues, issue_id) when is_binary(issue_id) do
@@ -925,6 +1009,11 @@ defmodule SymphonyElixir.Orchestrator do
         %{
           issue_id: issue_id,
           identifier: metadata.identifier,
+          title: metadata.issue.title,
+          url: metadata.issue.url,
+          priority: metadata.issue.priority,
+          labels: metadata.issue.labels,
+          branch_name: metadata.issue.branch_name,
           state: metadata.issue.state,
           session_id: metadata.session_id,
           codex_app_server_pid: metadata.codex_app_server_pid,
@@ -948,6 +1037,11 @@ defmodule SymphonyElixir.Orchestrator do
           attempt: attempt,
           due_in_ms: max(0, due_at_ms - now_ms),
           identifier: Map.get(retry, :identifier),
+          title: Map.get(retry, :title),
+          url: Map.get(retry, :url),
+          priority: Map.get(retry, :priority),
+          labels: Map.get(retry, :labels),
+          branch_name: Map.get(retry, :branch_name),
           error: Map.get(retry, :error)
         }
       end)
@@ -956,6 +1050,8 @@ defmodule SymphonyElixir.Orchestrator do
      %{
        running: running,
        retrying: retrying,
+       blocked_auto: get_in(state.observed_queues, [:blocked_auto]) || [],
+       human_waiting: get_in(state.observed_queues, [:human_waiting]) || [],
        codex_totals: state.codex_totals,
        rate_limits: Map.get(state, :codex_rate_limits),
        polling: %{
@@ -982,6 +1078,23 @@ defmodule SymphonyElixir.Orchestrator do
        requested_at: DateTime.utc_now(),
        operations: ["poll", "reconcile"]
      }, state}
+  end
+
+  defp refresh_observed_queues(%State{} = state) do
+    observed_states =
+      Config.linear_active_states()
+      |> Kernel.++(["Waiting"])
+      |> Enum.map(&to_string/1)
+      |> Enum.uniq()
+
+    case Tracker.fetch_issues_by_states(observed_states) do
+      {:ok, issues} when is_list(issues) ->
+        %{state | observed_queues: ObservedQueues.build(issues)}
+
+      {:error, reason} ->
+        Logger.debug("Failed to refresh observed queues: #{inspect(reason)}")
+        state
+    end
   end
 
   defp integrate_codex_update(running_entry, %{event: event, timestamp: timestamp} = update) do

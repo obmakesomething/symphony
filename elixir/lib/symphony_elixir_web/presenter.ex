@@ -11,14 +11,22 @@ defmodule SymphonyElixirWeb.Presenter do
 
     case Orchestrator.snapshot(orchestrator, snapshot_timeout_ms) do
       %{} = snapshot ->
+        blocked_auto = observed_queue_entries(snapshot, :blocked_auto)
+        human_waiting = observed_queue_entries(snapshot, :human_waiting)
+
         %{
           generated_at: generated_at,
+          project: project_payload(),
           counts: %{
             running: length(snapshot.running),
-            retrying: length(snapshot.retrying)
+            retrying: length(snapshot.retrying),
+            blocked_auto: length(blocked_auto),
+            human_waiting: length(human_waiting)
           },
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
+          blocked_auto: blocked_auto,
+          human_waiting: human_waiting,
           codex_totals: snapshot.codex_totals,
           rate_limits: snapshot.rate_limits
         }
@@ -65,6 +73,7 @@ defmodule SymphonyElixirWeb.Presenter do
       issue_identifier: issue_identifier,
       issue_id: issue_id_from_entries(running, retry),
       status: issue_status(running, retry),
+      project: project_payload(),
       workspace: %{
         path: Path.join(Config.workspace_root(), issue_identifier)
       },
@@ -79,7 +88,7 @@ defmodule SymphonyElixirWeb.Presenter do
       },
       recent_events: (running && recent_events_payload(running)) || [],
       last_error: retry && retry.error,
-      tracked: %{}
+      tracked: tracked_payload(running, retry)
     }
   end
 
@@ -95,7 +104,9 @@ defmodule SymphonyElixirWeb.Presenter do
   defp issue_status(_running, _retry), do: "running"
 
   defp running_entry_payload(entry) do
-    %{
+    metadata = issue_metadata_payload(entry, include_branch_name: false)
+
+    Map.merge(metadata, %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       state: entry.state,
@@ -110,17 +121,26 @@ defmodule SymphonyElixirWeb.Presenter do
         output_tokens: entry.codex_output_tokens,
         total_tokens: entry.codex_total_tokens
       }
-    }
+    })
   end
 
   defp retry_entry_payload(entry) do
-    %{
+    metadata = issue_metadata_payload(entry, include_branch_name: false)
+
+    Map.merge(metadata, %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       attempt: entry.attempt,
       due_at: due_at_iso8601(entry.due_in_ms),
       error: entry.error
-    }
+    })
+  end
+
+  defp observed_queue_entries(snapshot, key) when is_map(snapshot) do
+    case Map.get(snapshot, key) do
+      entries when is_list(entries) -> entries
+      _ -> []
+    end
   end
 
   defp running_issue_payload(running) do
@@ -161,6 +181,50 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp tracked_payload(running, retry) do
+    [issue_metadata_payload(retry), issue_metadata_payload(running)]
+    |> Enum.reduce(%{}, fn item, acc -> Map.merge(acc, item) end)
+    |> Map.put(:state, (running && running.state) || nil)
+    |> Map.put(:branch_name, (running && Map.get(running, :branch_name)) || (retry && Map.get(retry, :branch_name)))
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+    |> Map.new()
+  end
+
+  defp issue_metadata_payload(entry), do: issue_metadata_payload(entry, [])
+
+  defp issue_metadata_payload(nil, _opts), do: %{}
+
+  defp issue_metadata_payload(entry, opts) do
+    %{
+      title: Map.get(entry, :title),
+      url: Map.get(entry, :url),
+      priority: Map.get(entry, :priority),
+      labels: normalize_labels(Map.get(entry, :labels)),
+      branch_name: if(Keyword.get(opts, :include_branch_name, true), do: Map.get(entry, :branch_name))
+    }
+    |> Enum.reject(fn
+      {:labels, _value} -> false
+      {_key, value} -> is_nil(value)
+    end)
+    |> Map.new()
+  end
+
+  defp normalize_labels(labels) when is_list(labels), do: labels
+  defp normalize_labels(_labels), do: []
+
+  defp project_payload do
+    case Config.linear_scope() do
+      {:project, slug} ->
+        %{slug: slug, url: "https://linear.app/project/#{slug}/issues"}
+
+      {:team, key} ->
+        %{key: key}
+
+      _ ->
+        nil
+    end
+  end
 
   defp due_at_iso8601(due_in_ms) when is_integer(due_in_ms) do
     DateTime.utc_now()

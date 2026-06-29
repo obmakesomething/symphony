@@ -365,15 +365,17 @@ defmodule SymphonyElixir.Codex.AppServer do
       {:error, _reason} ->
         log_non_json_stream_line(payload_string, "turn stream")
 
-        emit_message(
-          on_message,
-          :malformed,
-          %{
-            payload: payload_string,
-            raw: payload_string
-          },
-          metadata_from_message(port, %{raw: payload_string})
-        )
+        if likely_json_payload?(payload_string) do
+          emit_message(
+            on_message,
+            :malformed,
+            %{
+              payload: payload_string,
+              raw: payload_string
+            },
+            metadata_from_message(port, %{raw: payload_string})
+          )
+        end
 
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
     end
@@ -877,6 +879,15 @@ defmodule SymphonyElixir.Codex.AppServer do
         Logger.debug("Codex #{stream_label} output: #{text}")
       end
     end
+  end
+
+  defp likely_json_payload?(data) do
+    trimmed =
+      data
+      |> to_string()
+      |> String.trim_leading()
+
+    String.starts_with?(trimmed, "{") or String.starts_with?(trimmed, "[")
   end
 
   defp issue_context(%{id: issue_id, identifier: identifier}) do

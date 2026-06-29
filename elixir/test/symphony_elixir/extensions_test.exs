@@ -342,11 +342,19 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert state_payload == %{
              "generated_at" => state_payload["generated_at"],
-             "counts" => %{"running" => 1, "retrying" => 1},
+             "project" => %{
+               "slug" => "project",
+               "url" => "https://linear.app/project/project/issues"
+             },
+             "counts" => %{"running" => 1, "retrying" => 1, "blocked_auto" => 0, "human_waiting" => 0},
              "running" => [
                %{
                  "issue_id" => "issue-http",
                  "issue_identifier" => "MT-HTTP",
+                 "title" => "HTTP issue title",
+                 "url" => "https://linear.app/issue/MT-HTTP/http-issue-title",
+                 "priority" => 2,
+                 "labels" => ["backend", "infra"],
                  "state" => "In Progress",
                  "session_id" => "thread-http",
                  "turn_count" => 7,
@@ -361,11 +369,17 @@ defmodule SymphonyElixir.ExtensionsTest do
                %{
                  "issue_id" => "issue-retry",
                  "issue_identifier" => "MT-RETRY",
+                 "title" => "Retry issue title",
+                 "url" => "https://linear.app/issue/MT-RETRY/retry-issue-title",
+                 "priority" => 1,
+                 "labels" => ["bug"],
                  "attempt" => 2,
                  "due_at" => state_payload["retrying"] |> List.first() |> Map.fetch!("due_at"),
                  "error" => "boom"
                }
              ],
+             "blocked_auto" => [],
+             "human_waiting" => [],
              "codex_totals" => %{
                "input_tokens" => 4,
                "output_tokens" => 8,
@@ -382,6 +396,10 @@ defmodule SymphonyElixir.ExtensionsTest do
              "issue_identifier" => "MT-HTTP",
              "issue_id" => "issue-http",
              "status" => "running",
+             "project" => %{
+               "slug" => "project",
+               "url" => "https://linear.app/project/project/issues"
+             },
              "workspace" => %{"path" => Path.join(Config.workspace_root(), "MT-HTTP")},
              "attempts" => %{"restart_count" => 0, "current_retry_attempt" => 0},
              "running" => %{
@@ -398,7 +416,14 @@ defmodule SymphonyElixir.ExtensionsTest do
              "logs" => %{"codex_session_logs" => []},
              "recent_events" => [],
              "last_error" => nil,
-             "tracked" => %{}
+             "tracked" => %{
+               "title" => "HTTP issue title",
+               "url" => "https://linear.app/issue/MT-HTTP/http-issue-title",
+               "priority" => 2,
+               "labels" => ["backend", "infra"],
+               "branch_name" => "feat/http-issue-title",
+               "state" => "In Progress"
+             }
            }
 
     conn = get(build_conn(), "/api/v1/MT-RETRY")
@@ -416,6 +441,81 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert %{"queued" => true, "coalesced" => false, "operations" => ["poll", "reconcile"]} =
              json_response(conn, 202)
+  end
+
+  test "phoenix observability api includes blocked auto and human waiting queues" do
+    orchestrator_name = Module.concat(__MODULE__, :ObservedQueuesApiOrchestrator)
+
+    {:ok, _pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot:
+          Map.merge(static_snapshot(), %{
+            blocked_auto: [
+              %{
+                issue_id: "issue-blocked-auto",
+                issue_identifier: "OB-828",
+                title: "J1 | A30 | Monitor response and classify outcome",
+                url: "https://linear.app/issue/OB-828",
+                priority: 2,
+                labels: ["exec:auto", "lane:follow"],
+                state: "Todo",
+                reason: "Blocked by OB-827 (Waiting)",
+                blocked_by: [%{identifier: "OB-827", state: "Waiting"}]
+              }
+            ],
+            human_waiting: [
+              %{
+                issue_id: "issue-human-waiting",
+                issue_identifier: "OB-827",
+                title: "J1 | A20 | Manual submit via official path",
+                url: "https://linear.app/issue/OB-827",
+                priority: 1,
+                labels: ["channel:manual", "lane:now"],
+                state: "Waiting",
+                reason: "channel:manual",
+                blocked_by: []
+              }
+            ]
+          })
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = json_response(get(build_conn(), "/api/v1/state"), 200)
+
+    assert state_payload["counts"]["blocked_auto"] == 1
+    assert state_payload["counts"]["human_waiting"] == 1
+
+    assert state_payload["blocked_auto"] == [
+             %{
+               "issue_id" => "issue-blocked-auto",
+               "issue_identifier" => "OB-828",
+               "title" => "J1 | A30 | Monitor response and classify outcome",
+               "url" => "https://linear.app/issue/OB-828",
+               "priority" => 2,
+               "labels" => ["exec:auto", "lane:follow"],
+               "state" => "Todo",
+               "reason" => "Blocked by OB-827 (Waiting)",
+               "blocked_by" => [
+                 %{"identifier" => "OB-827", "state" => "Waiting"}
+               ]
+             }
+           ]
+
+    assert state_payload["human_waiting"] == [
+             %{
+               "issue_id" => "issue-human-waiting",
+               "issue_identifier" => "OB-827",
+               "title" => "J1 | A20 | Manual submit via official path",
+               "url" => "https://linear.app/issue/OB-827",
+               "priority" => 1,
+               "labels" => ["channel:manual", "lane:now"],
+               "state" => "Waiting",
+               "reason" => "channel:manual",
+               "blocked_by" => []
+             }
+           ]
   end
 
   test "phoenix observability api preserves 405, 404, and unavailable behavior" do
@@ -531,8 +631,17 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     {:ok, view, html} = live(build_conn(), "/")
     assert html =~ "Operations Dashboard"
+    assert html =~ "Linear project"
+    assert html =~ "project"
     assert html =~ "MT-HTTP"
+    assert html =~ "HTTP issue title"
+    assert html =~ "Open in Linear"
+    assert html =~ "P2"
+    assert html =~ "backend"
+    assert html =~ "infra"
     assert html =~ "MT-RETRY"
+    assert html =~ "Retry issue title"
+    assert html =~ "bug"
     assert html =~ "rendered"
     assert html =~ "Runtime"
     assert html =~ "Live"
@@ -587,6 +696,79 @@ defmodule SymphonyElixir.ExtensionsTest do
     end)
   end
 
+  test "dashboard liveview renders blocked auto and human waiting sections" do
+    orchestrator_name = Module.concat(__MODULE__, :DashboardObservedQueuesOrchestrator)
+
+    {:ok, _orchestrator_pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot:
+          Map.merge(static_snapshot(), %{
+            blocked_auto: [
+              %{
+                issue_id: "issue-blocked-auto",
+                issue_identifier: "OB-828",
+                title: "J1 | A30 | Monitor response and classify outcome",
+                url: "https://linear.app/issue/OB-828",
+                priority: 2,
+                labels: ["exec:auto", "lane:follow"],
+                state: "Todo",
+                reason: "Blocked by OB-827 (Waiting)",
+                blocked_by: [%{identifier: "OB-827", state: "Waiting"}]
+              }
+            ],
+            human_waiting: [
+              %{
+                issue_id: "issue-human-waiting",
+                issue_identifier: "OB-827",
+                title: "J1 | A20 | Manual submit via official path",
+                url: "https://linear.app/issue/OB-827",
+                priority: 1,
+                labels: ["channel:manual", "lane:now"],
+                state: "Waiting",
+                reason: "channel:manual",
+                blocked_by: []
+              }
+            ]
+          })
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    assert html =~ "Blocked auto queue"
+    assert html =~ "Human waiting queue"
+    assert html =~ "OB-828"
+    assert html =~ "Blocked by OB-827 (Waiting)"
+    assert html =~ "OB-827"
+    assert html =~ "channel:manual"
+  end
+
+  test "dashboard liveview renders team scope without crashing" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: nil,
+      tracker_team_key: "OB"
+    )
+
+    orchestrator_name = Module.concat(__MODULE__, :DashboardTeamOrchestrator)
+
+    {:ok, _orchestrator_pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot: static_snapshot()
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    assert html =~ "Operations Dashboard"
+    assert html =~ "Linear team"
+    assert html =~ "OB"
+    refute html =~ "Linear project"
+  end
+
   test "dashboard liveview renders an unavailable state without crashing" do
     start_test_endpoint(
       orchestrator: Module.concat(__MODULE__, :MissingDashboardOrchestrator),
@@ -632,7 +814,12 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     response = Req.get!("http://127.0.0.1:#{port}/api/v1/state")
     assert response.status == 200
-    assert response.body["counts"] == %{"running" => 1, "retrying" => 1}
+    assert response.body["counts"] == %{
+             "running" => 1,
+             "retrying" => 1,
+             "blocked_auto" => 0,
+             "human_waiting" => 0
+           }
 
     dashboard_css = Req.get!("http://127.0.0.1:#{port}/dashboard.css")
     assert dashboard_css.status == 200
@@ -680,6 +867,11 @@ defmodule SymphonyElixir.ExtensionsTest do
         %{
           issue_id: "issue-http",
           identifier: "MT-HTTP",
+          title: "HTTP issue title",
+          url: "https://linear.app/issue/MT-HTTP/http-issue-title",
+          priority: 2,
+          labels: ["backend", "infra"],
+          branch_name: "feat/http-issue-title",
           state: "In Progress",
           session_id: "thread-http",
           turn_count: 7,
@@ -697,6 +889,10 @@ defmodule SymphonyElixir.ExtensionsTest do
         %{
           issue_id: "issue-retry",
           identifier: "MT-RETRY",
+          title: "Retry issue title",
+          url: "https://linear.app/issue/MT-RETRY/retry-issue-title",
+          priority: 1,
+          labels: ["bug"],
           attempt: 2,
           due_in_ms: 2_000,
           error: "boom"

@@ -126,6 +126,13 @@ defmodule SymphonyElixir.AgentRunner do
       {:ok, []} ->
         {:done, issue}
 
+      {:error, {:linear_rate_limited, _status} = reason} ->
+        Logger.warning(
+          "Linear rate limited while refreshing #{issue_context(issue)} after turn completion: #{inspect(reason)}; deferring continuation to orchestrator"
+        )
+
+        {:done, issue}
+
       {:error, reason} ->
         {:error, {:issue_state_refresh_failed, reason}}
     end

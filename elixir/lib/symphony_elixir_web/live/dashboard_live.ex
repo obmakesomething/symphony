@@ -53,6 +53,25 @@ defmodule SymphonyElixirWeb.DashboardLive do
             <p class="hero-copy">
               Current state, retry pressure, token usage, and orchestration health for the active Symphony runtime.
             </p>
+            <%= if @payload[:project] do %>
+              <div class="hero-meta">
+                <span class="hero-meta-label">
+                  <%= project_scope_label(@payload.project) %>
+                </span>
+                <%= if project_url(@payload.project) do %>
+                  <a
+                    class="hero-project-link"
+                    href={project_url(@payload.project)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <%= project_scope_name(@payload.project) %>
+                  </a>
+                <% else %>
+                  <span class="hero-project-link"><%= project_scope_name(@payload.project) %></span>
+                <% end %>
+              </div>
+            <% end %>
           </div>
 
           <div class="status-stack">
@@ -89,6 +108,18 @@ defmodule SymphonyElixirWeb.DashboardLive do
             <p class="metric-label">Retrying</p>
             <p class="metric-value numeric"><%= @payload.counts.retrying %></p>
             <p class="metric-detail">Issues waiting for the next retry window.</p>
+          </article>
+
+          <article class="metric-card">
+            <p class="metric-label">Blocked auto</p>
+            <p class="metric-value numeric"><%= @payload.counts.blocked_auto %></p>
+            <p class="metric-detail">Auto issues in active states that are gated by open blockers.</p>
+          </article>
+
+          <article class="metric-card">
+            <p class="metric-label">Human waiting</p>
+            <p class="metric-value numeric"><%= @payload.counts.human_waiting %></p>
+            <p class="metric-detail">Manual or offline work currently parked in <code>Waiting</code>.</p>
           </article>
 
           <article class="metric-card">
@@ -131,7 +162,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
             <div class="table-wrap">
               <table class="data-table data-table-running">
                 <colgroup>
-                  <col style="width: 12rem;" />
+                  <col style="width: 18rem;" />
                   <col style="width: 8rem;" />
                   <col style="width: 7.5rem;" />
                   <col style="width: 8.5rem;" />
@@ -152,8 +183,28 @@ defmodule SymphonyElixirWeb.DashboardLive do
                   <tr :for={entry <- @payload.running}>
                     <td>
                       <div class="issue-stack">
-                        <span class="issue-id"><%= entry.issue_identifier %></span>
-                        <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
+                        <div class="issue-line">
+                          <span class="issue-id"><%= entry.issue_identifier %></span>
+                          <span :if={entry[:priority]} class="issue-pill issue-pill-priority">
+                            <%= priority_label(entry[:priority]) %>
+                          </span>
+                        </div>
+                        <span :if={entry[:title]} class="issue-title"><%= entry[:title] %></span>
+                        <div :if={(entry[:labels] || []) != []} class="issue-meta">
+                          <span :for={label <- entry[:labels] || []} class="issue-pill"><%= label %></span>
+                        </div>
+                        <div class="issue-links">
+                          <a
+                            :if={entry[:url]}
+                            class="issue-link"
+                            href={entry[:url]}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open in Linear
+                          </a>
+                          <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
+                        </div>
                       </div>
                     </td>
                     <td>
@@ -231,13 +282,162 @@ defmodule SymphonyElixirWeb.DashboardLive do
                   <tr :for={entry <- @payload.retrying}>
                     <td>
                       <div class="issue-stack">
-                        <span class="issue-id"><%= entry.issue_identifier %></span>
-                        <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
+                        <div class="issue-line">
+                          <span class="issue-id"><%= entry.issue_identifier %></span>
+                          <span :if={entry[:priority]} class="issue-pill issue-pill-priority">
+                            <%= priority_label(entry[:priority]) %>
+                          </span>
+                        </div>
+                        <span :if={entry[:title]} class="issue-title"><%= entry[:title] %></span>
+                        <div :if={(entry[:labels] || []) != []} class="issue-meta">
+                          <span :for={label <- entry[:labels] || []} class="issue-pill"><%= label %></span>
+                        </div>
+                        <div class="issue-links">
+                          <a
+                            :if={entry[:url]}
+                            class="issue-link"
+                            href={entry[:url]}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open in Linear
+                          </a>
+                          <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
+                        </div>
                       </div>
                     </td>
                     <td><%= entry.attempt %></td>
                     <td class="mono"><%= entry.due_at || "n/a" %></td>
                     <td><%= entry.error || "n/a" %></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          <% end %>
+        </section>
+
+        <section class="section-card">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Blocked auto queue</h2>
+              <p class="section-copy">Auto-executable issues that are armed but still blocked by open human or upstream tasks.</p>
+            </div>
+          </div>
+
+          <%= if @payload.blocked_auto == [] do %>
+            <p class="empty-state">No blocked auto issues are currently waiting on blockers.</p>
+          <% else %>
+            <div class="table-wrap">
+              <table class="data-table" style="min-width: 760px;">
+                <thead>
+                  <tr>
+                    <th>Issue</th>
+                    <th>State</th>
+                    <th>Blocked by</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr :for={entry <- @payload.blocked_auto}>
+                    <td>
+                      <div class="issue-stack">
+                        <div class="issue-line">
+                          <span class="issue-id"><%= entry.issue_identifier %></span>
+                          <span :if={entry[:priority]} class="issue-pill issue-pill-priority">
+                            <%= priority_label(entry[:priority]) %>
+                          </span>
+                        </div>
+                        <span :if={entry[:title]} class="issue-title"><%= entry[:title] %></span>
+                        <div :if={(entry[:labels] || []) != []} class="issue-meta">
+                          <span :for={label <- entry[:labels] || []} class="issue-pill"><%= label %></span>
+                        </div>
+                        <div class="issue-links">
+                          <a
+                            :if={entry[:url]}
+                            class="issue-link"
+                            href={entry[:url]}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open in Linear
+                          </a>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <span class={state_badge_class(entry.state)}>
+                        <%= entry.state %>
+                      </span>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span class="event-text"><%= entry.reason || "Blocked" %></span>
+                        <span :if={(entry[:blocked_by] || []) != []} class="muted event-meta">
+                          <%= blocker_list(entry[:blocked_by]) %>
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          <% end %>
+        </section>
+
+        <section class="section-card">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Human waiting queue</h2>
+              <p class="section-copy">Issues explicitly waiting on a person, offline step, or manual handoff.</p>
+            </div>
+          </div>
+
+          <%= if @payload.human_waiting == [] do %>
+            <p class="empty-state">No manual waiting issues are currently parked.</p>
+          <% else %>
+            <div class="table-wrap">
+              <table class="data-table" style="min-width: 760px;">
+                <thead>
+                  <tr>
+                    <th>Issue</th>
+                    <th>State</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr :for={entry <- @payload.human_waiting}>
+                    <td>
+                      <div class="issue-stack">
+                        <div class="issue-line">
+                          <span class="issue-id"><%= entry.issue_identifier %></span>
+                          <span :if={entry[:priority]} class="issue-pill issue-pill-priority">
+                            <%= priority_label(entry[:priority]) %>
+                          </span>
+                        </div>
+                        <span :if={entry[:title]} class="issue-title"><%= entry[:title] %></span>
+                        <div :if={(entry[:labels] || []) != []} class="issue-meta">
+                          <span :for={label <- entry[:labels] || []} class="issue-pill"><%= label %></span>
+                        </div>
+                        <div class="issue-links">
+                          <a
+                            :if={entry[:url]}
+                            class="issue-link"
+                            href={entry[:url]}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open in Linear
+                          </a>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <span class={state_badge_class(entry.state)}>
+                        <%= entry.state %>
+                      </span>
+                    </td>
+                    <td>
+                      <span class="event-text"><%= entry.reason || "Waiting" %></span>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -316,7 +516,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
     cond do
       String.contains?(normalized, ["progress", "running", "active"]) -> "#{base} state-badge-active"
       String.contains?(normalized, ["blocked", "error", "failed"]) -> "#{base} state-badge-danger"
-      String.contains?(normalized, ["todo", "queued", "pending", "retry"]) -> "#{base} state-badge-warning"
+      String.contains?(normalized, ["todo", "queued", "pending", "retry", "waiting", "review", "backlog"]) -> "#{base} state-badge-warning"
       true -> base
     end
   end
@@ -324,6 +524,43 @@ defmodule SymphonyElixirWeb.DashboardLive do
   defp schedule_runtime_tick do
     Process.send_after(self(), :runtime_tick, @runtime_tick_ms)
   end
+
+  defp project_scope_label(project) when is_map(project) do
+    if Map.get(project, :key), do: "Linear team", else: "Linear project"
+  end
+
+  defp project_scope_name(project) when is_map(project) do
+    Map.get(project, :key) || Map.get(project, :slug) || "unknown"
+  end
+
+  defp project_url(project) when is_map(project), do: Map.get(project, :url)
+
+  defp priority_label(priority) when is_integer(priority), do: "P#{priority}"
+  defp priority_label(_priority), do: "Priority n/a"
+
+  defp blocker_list(blocked_by) when is_list(blocked_by) do
+    blocked_by
+    |> Enum.map(&blocker_label/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(", ")
+  end
+
+  defp blocker_list(_blocked_by), do: ""
+
+  defp blocker_label(%{} = blocker) do
+    identifier = Map.get(blocker, :identifier) || Map.get(blocker, "identifier")
+    state = Map.get(blocker, :state) || Map.get(blocker, "state")
+
+    cond do
+      present?(identifier) and present?(state) -> "#{identifier} (#{state})"
+      present?(identifier) -> identifier
+      present?(state) -> state
+      true -> nil
+    end
+  end
+
+  defp present?(value) when is_binary(value), do: String.trim(value) != ""
+  defp present?(_value), do: false
 
   defp pretty_value(nil), do: "n/a"
   defp pretty_value(value), do: inspect(value, pretty: true, limit: :infinity)

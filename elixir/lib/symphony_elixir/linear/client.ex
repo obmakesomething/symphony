@@ -9,9 +9,54 @@ defmodule SymphonyElixir.Linear.Client do
   @issue_page_size 50
   @max_error_body_log_bytes 1_000
 
-  @query """
+  @query_by_project """
   query SymphonyLinearPoll($projectSlug: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
     issues(filter: {project: {slugId: {eq: $projectSlug}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
+      nodes {
+        id
+        identifier
+        title
+        description
+        priority
+        state {
+          name
+        }
+        branchName
+        url
+        assignee {
+          id
+        }
+        labels {
+          nodes {
+            name
+          }
+        }
+        inverseRelations(first: $relationFirst) {
+          nodes {
+            type
+            issue {
+              id
+              identifier
+              state {
+                name
+              }
+            }
+          }
+        }
+        createdAt
+        updatedAt
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+  """
+
+  @query_by_team """
+  query SymphonyLinearPollByTeam($teamKey: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
+    issues(filter: {team: {key: {eq: $teamKey}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
       nodes {
         id
         identifier
@@ -105,18 +150,16 @@ defmodule SymphonyElixir.Linear.Client do
 
   @spec fetch_candidate_issues() :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_candidate_issues do
-    project_slug = Config.linear_project_slug()
-
     cond do
       is_nil(Config.linear_api_token()) ->
         {:error, :missing_linear_api_token}
 
-      is_nil(project_slug) ->
-        {:error, :missing_linear_project_slug}
-
       true ->
-        with {:ok, assignee_filter} <- routing_assignee_filter() do
-          do_fetch_by_states(project_slug, Config.linear_active_states(), assignee_filter)
+        with {:ok, scope} <- linear_scope_filter(),
+             {:ok, assignee_filter} <- routing_assignee_filter() do
+          do_fetch_by_states(scope, Config.linear_active_states(), assignee_filter,
+            candidate_filter?: true
+          )
         end
     end
   end
@@ -128,17 +171,14 @@ defmodule SymphonyElixir.Linear.Client do
     if normalized_states == [] do
       {:ok, []}
     else
-      project_slug = Config.linear_project_slug()
-
       cond do
         is_nil(Config.linear_api_token()) ->
           {:error, :missing_linear_api_token}
 
-        is_nil(project_slug) ->
-          {:error, :missing_linear_project_slug}
-
         true ->
-          do_fetch_by_states(project_slug, normalized_states, nil)
+          with {:ok, scope} <- linear_scope_filter() do
+            do_fetch_by_states(scope, normalized_states, nil)
+          end
       end
     end
   end
@@ -174,7 +214,7 @@ defmodule SymphonyElixir.Linear.Client do
             linear_error_context(payload, response)
         )
 
-        {:error, {:linear_api_status, response.status}}
+        {:error, linear_api_status_reason(response)}
 
       {:error, reason} ->
         Logger.error("Linear GraphQL request failed: #{inspect(reason)}")
@@ -218,25 +258,36 @@ defmodule SymphonyElixir.Linear.Client do
     |> finalize_paginated_issues()
   end
 
-  defp do_fetch_by_states(project_slug, state_names, assignee_filter) do
-    do_fetch_by_states_page(project_slug, state_names, assignee_filter, nil, [])
+  @doc false
+  @spec candidate_visible_for_test(Issue.t()) :: boolean()
+  def candidate_visible_for_test(%Issue{} = issue), do: candidate_visible?(issue)
+
+  defp do_fetch_by_states(scope, state_names, assignee_filter, opts \\ []) do
+    do_fetch_by_states_page(scope, state_names, assignee_filter, nil, [], opts)
   end
 
-  defp do_fetch_by_states_page(project_slug, state_names, assignee_filter, after_cursor, acc_issues) do
+  defp do_fetch_by_states_page(scope, state_names, assignee_filter, after_cursor, acc_issues, opts) do
+    candidate_filter? = Keyword.get(opts, :candidate_filter?, false)
+
     with {:ok, body} <-
-           graphql(@query, %{
-             projectSlug: project_slug,
-             stateNames: state_names,
-             first: @issue_page_size,
-             relationFirst: @issue_page_size,
-             after: after_cursor
-           }),
+           graphql(
+             scope_query(scope),
+             scope_variables(scope, state_names, after_cursor)
+           ),
          {:ok, issues, page_info} <- decode_linear_page_response(body, assignee_filter) do
+      issues = maybe_filter_candidate_issues(issues, candidate_filter?)
       updated_acc = prepend_page_issues(issues, acc_issues)
 
       case next_page_cursor(page_info) do
         {:ok, next_cursor} ->
-          do_fetch_by_states_page(project_slug, state_names, assignee_filter, next_cursor, updated_acc)
+          do_fetch_by_states_page(
+            scope,
+            state_names,
+            assignee_filter,
+            next_cursor,
+            updated_acc,
+            opts
+          )
 
         :done ->
           {:ok, finalize_paginated_issues(updated_acc)}
@@ -300,6 +351,60 @@ defmodule SymphonyElixir.Linear.Client do
       |> summarize_error_body()
 
     operation_name <> " body=" <> body
+  end
+
+  defp linear_api_status_reason(%{status: status} = response) do
+    if linear_rate_limited?(response) do
+      {:linear_rate_limited, status}
+    else
+      {:linear_api_status, status}
+    end
+  end
+
+  defp linear_rate_limited?(%{body: body}) when is_binary(body) do
+    normalized =
+      body
+      |> String.upcase()
+      |> String.replace(" ", "")
+
+    String.contains?(normalized, "RATELIMITED") or String.contains?(normalized, "\"STATUSCODE\":429")
+  end
+
+  defp linear_rate_limited?(%{body: %{"errors" => errors}}) when is_list(errors) do
+    Enum.any?(errors, &linear_rate_limit_error?/1)
+  end
+
+  defp linear_rate_limited?(%{body: body}) when is_map(body) do
+    linear_rate_limit_error?(body) or linear_rate_limited_in_values?(Map.values(body))
+  end
+
+  defp linear_rate_limited?(_response), do: false
+
+  defp linear_rate_limited_in_values?(values) when is_list(values) do
+    Enum.any?(values, fn
+      value when is_map(value) -> linear_rate_limited?(%{body: value})
+      value when is_list(value) -> linear_rate_limited_in_values?(value)
+      _ -> false
+    end)
+  end
+
+  defp linear_rate_limit_error?(%{"extensions" => extensions}) when is_map(extensions) do
+    linear_rate_limit_extensions?(extensions)
+  end
+
+  defp linear_rate_limit_error?(%{extensions: extensions}) when is_map(extensions) do
+    linear_rate_limit_extensions?(extensions)
+  end
+
+  defp linear_rate_limit_error?(%{"statusCode" => 429}), do: true
+  defp linear_rate_limit_error?(%{statusCode: 429}), do: true
+  defp linear_rate_limit_error?(_payload), do: false
+
+  defp linear_rate_limit_extensions?(extensions) when is_map(extensions) do
+    Map.get(extensions, "code") == "RATELIMITED" or
+      Map.get(extensions, :code) == "RATELIMITED" or
+      Map.get(extensions, "statusCode") == 429 or
+      Map.get(extensions, :statusCode) == 429
   end
 
   defp summarize_error_body(body) when is_binary(body) do
@@ -481,6 +586,138 @@ defmodule SymphonyElixir.Linear.Client do
   end
 
   defp normalize_assignee_match_value(_value), do: nil
+
+  defp linear_scope_filter do
+    case Config.linear_scope() do
+      {:project, project_slug} when is_binary(project_slug) -> {:ok, {:project, project_slug}}
+      {:team, team_key} when is_binary(team_key) -> {:ok, {:team, team_key}}
+      _ -> {:error, :missing_linear_scope}
+    end
+  end
+
+  defp scope_query({:project, _project_slug}), do: @query_by_project
+  defp scope_query({:team, _team_key}), do: @query_by_team
+
+  defp scope_variables({:project, project_slug}, state_names, after_cursor) do
+    %{
+      projectSlug: project_slug,
+      stateNames: state_names,
+      first: @issue_page_size,
+      relationFirst: @issue_page_size,
+      after: after_cursor
+    }
+  end
+
+  defp scope_variables({:team, team_key}, state_names, after_cursor) do
+    %{
+      teamKey: team_key,
+      stateNames: state_names,
+      first: @issue_page_size,
+      relationFirst: @issue_page_size,
+      after: after_cursor
+    }
+  end
+
+  defp maybe_filter_candidate_issues(issues, true) when is_list(issues) do
+    Enum.filter(issues, &candidate_visible?/1)
+  end
+
+  defp maybe_filter_candidate_issues(issues, _candidate_filter?), do: issues
+
+  defp candidate_visible?(%Issue{} = issue) do
+    issue.assigned_to_worker and
+      has_required_labels?(issue) and
+      not excluded_by_label?(issue) and
+      not excluded_by_text?(issue) and
+      not blocked_by_open_issue?(issue)
+  end
+
+  defp has_required_labels?(%Issue{labels: labels}) do
+    issue_labels = MapSet.new(labels || [])
+
+    Config.linear_required_labels()
+    |> normalize_filter_values()
+    |> Enum.all?(&MapSet.member?(issue_labels, &1))
+  end
+
+  defp excluded_by_label?(%Issue{labels: labels}) do
+    issue_labels = MapSet.new(labels || [])
+
+    Config.linear_excluded_labels()
+    |> normalize_filter_values()
+    |> Enum.any?(&MapSet.member?(issue_labels, &1))
+  end
+
+  defp excluded_by_text?(%Issue{} = issue) do
+    Config.linear_excluded_text_terms()
+    |> normalize_filter_values()
+    |> Enum.any?(fn term ->
+      excluded_title_term?(issue.title, term) or excluded_description_marker?(issue.description, term)
+    end)
+  end
+
+  defp excluded_title_term?(title, term) when is_binary(term) do
+    case normalize_text(title) do
+      nil -> false
+      normalized_title -> String.contains?(normalized_title, term)
+    end
+  end
+
+  defp excluded_title_term?(_title, _term), do: false
+
+  defp excluded_description_marker?(description, term)
+       when is_binary(description) and is_binary(term) do
+    description
+    |> String.split(~r/\R/, trim: true)
+    |> Enum.map(&normalize_text/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.any?(fn line ->
+      String.starts_with?(line, "#{term}:") or
+        String.starts_with?(line, "[#{term}]") or
+        String.starts_with?(line, "(#{term})") or
+        String.contains?(line, "mode: #{term}") or
+        String.contains?(line, "channel: #{term}")
+    end)
+  end
+
+  defp excluded_description_marker?(_description, _term), do: false
+
+  defp blocked_by_open_issue?(%Issue{blocked_by: blocked_by}) when is_list(blocked_by) do
+    terminal_states =
+      Config.linear_terminal_states()
+      |> normalize_filter_values()
+      |> MapSet.new()
+
+    Enum.any?(blocked_by, fn
+      %{state: state} ->
+        case normalize_text(state) do
+          nil -> true
+          normalized_state -> not MapSet.member?(terminal_states, normalized_state)
+        end
+
+      _ ->
+        true
+    end)
+  end
+
+  defp blocked_by_open_issue?(_issue), do: false
+
+  defp normalize_filter_values(values) when is_list(values) do
+    values
+    |> Enum.map(&normalize_text/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp normalize_filter_values(_values), do: []
+
+  defp normalize_text(value) when is_binary(value) do
+    case value |> String.trim() |> String.downcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp normalize_text(_value), do: nil
 
   defp extract_labels(%{"labels" => %{"nodes" => labels}}) when is_list(labels) do
     labels

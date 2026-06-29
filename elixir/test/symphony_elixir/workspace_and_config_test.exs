@@ -37,6 +37,115 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
+  test "workspace hook receives issue metadata through environment variables" do
+    workspace_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-workspace-hook-env-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        hook_after_create: """
+        printf '%s\\n' "$SYMPHONY_ISSUE_IDENTIFIER" > issue_env.txt
+        printf '%s\\n' "$SYMPHONY_ISSUE_TITLE" >> issue_env.txt
+        printf '%s\\n' "$SYMPHONY_ISSUE_LABELS" >> issue_env.txt
+        printf '%s\\n' "$SYMPHONY_ISSUE_STATE" >> issue_env.txt
+        printf '%s\\n' "$SYMPHONY_ISSUE_URL" >> issue_env.txt
+        printf '%s' "$SYMPHONY_ISSUE_DESCRIPTION" > issue_description.txt
+        """
+      )
+
+      issue = %{
+        id: "issue-env",
+        identifier: "MT-ENV",
+        title: "GetAJob bridge",
+        description: "Repo URL: file:///tmp/repo.git\\nRepo Branch: main",
+        state: "Todo",
+        url: "https://linear.app/oblee/issue/MT-ENV",
+        labels: ["exec:auto", "lane:follow"]
+      }
+
+      assert {:ok, workspace} = Workspace.create_for_issue(issue)
+
+      assert File.read!(Path.join(workspace, "issue_env.txt")) ==
+               "MT-ENV\nGetAJob bridge\nexec:auto,lane:follow\nTodo\nhttps://linear.app/oblee/issue/MT-ENV\n"
+
+      assert File.read!(Path.join(workspace, "issue_description.txt")) ==
+               "Repo URL: file:///tmp/repo.git\\nRepo Branch: main"
+    after
+      File.rm_rf(workspace_root)
+    end
+  end
+
+  test "workspace bootstrap hook can override repo per issue description" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-workspace-hook-override-#{System.unique_integer([:positive])}"
+      )
+
+    previous_repo_url = System.get_env("SOURCE_REPO_URL")
+    previous_repo_branch = System.get_env("SOURCE_REPO_BRANCH")
+
+    try do
+      default_repo = Path.join(test_root, "default")
+      override_repo = Path.join(test_root, "override")
+      workspace_root = Path.join(test_root, "workspaces")
+
+      for repo <- [default_repo, override_repo] do
+        File.mkdir_p!(repo)
+        System.cmd("git", ["-C", repo, "init", "-b", "main"])
+        System.cmd("git", ["-C", repo, "config", "user.name", "Test User"])
+        System.cmd("git", ["-C", repo, "config", "user.email", "test@example.com"])
+      end
+
+      File.write!(Path.join(default_repo, "README.md"), "default repo\n")
+      System.cmd("git", ["-C", default_repo, "add", "README.md"])
+      System.cmd("git", ["-C", default_repo, "commit", "-m", "default"])
+
+      File.write!(Path.join(override_repo, "README.md"), "override repo\n")
+      System.cmd("git", ["-C", override_repo, "add", "README.md"])
+      System.cmd("git", ["-C", override_repo, "commit", "-m", "override"])
+
+      System.put_env("SOURCE_REPO_URL", default_repo)
+      System.put_env("SOURCE_REPO_BRANCH", "main")
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        hook_after_create: """
+        repo_url="${SOURCE_REPO_URL:-}"
+        repo_branch="${SOURCE_REPO_BRANCH:-main}"
+
+        if [ -n "${SYMPHONY_ISSUE_DESCRIPTION:-}" ]; then
+          override_repo="$(printf '%s\\n' "$SYMPHONY_ISSUE_DESCRIPTION" | sed -n 's/^Repo URL:[[:space:]]*//p' | head -n 1)"
+          override_branch="$(printf '%s\\n' "$SYMPHONY_ISSUE_DESCRIPTION" | sed -n 's/^Repo Branch:[[:space:]]*//p' | head -n 1)"
+          [ -n "$override_repo" ] && repo_url="$override_repo"
+          [ -n "$override_branch" ] && repo_branch="$override_branch"
+        fi
+
+        if [ -n "$repo_url" ]; then
+          git clone --depth 1 --branch "$repo_branch" "$repo_url" .
+        fi
+        """
+      )
+
+      issue = %{
+        id: "issue-override",
+        identifier: "MT-OVERRIDE",
+        description: "Repo URL: #{override_repo}\nRepo Branch: main"
+      }
+
+      assert {:ok, workspace} = Workspace.create_for_issue(issue)
+      assert File.read!(Path.join(workspace, "README.md")) == "override repo\n"
+    after
+      restore_env("SOURCE_REPO_URL", previous_repo_url)
+      restore_env("SOURCE_REPO_BRANCH", previous_repo_branch)
+      File.rm_rf(test_root)
+    end
+  end
+
   test "workspace path is deterministic per issue identifier" do
     workspace_root =
       Path.join(
@@ -331,6 +440,96 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     issue = Client.normalize_issue_for_test(raw_issue, "user-1")
 
     refute issue.assigned_to_worker
+  end
+
+  test "linear candidate filtering requires exec:auto and excludes manual labels" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_required_labels: ["exec:auto"],
+      tracker_excluded_labels: ["exec:manual", "mode:manual", "mode:offline"]
+    )
+
+    issue =
+      %Issue{
+        id: "issue-42",
+        identifier: "MT-42",
+        title: "Auto issue",
+        description: "Runnable",
+        labels: ["exec:auto", "mode:manual"],
+        assigned_to_worker: true
+      }
+
+    refute Client.candidate_visible_for_test(issue)
+
+    allowed_issue = %{issue | labels: ["exec:auto", "lane:now"]}
+    assert Client.candidate_visible_for_test(allowed_issue)
+  end
+
+  test "linear candidate filtering excludes manual and offline text markers" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_required_labels: ["exec:auto"],
+      tracker_excluded_text_terms: ["manual", "offline"]
+    )
+
+    manual_issue =
+      %Issue{
+        id: "issue-77",
+        identifier: "MT-77",
+        title: "[MANUAL] Needs console work",
+        description: "exec:auto is present but should be skipped",
+        labels: ["exec:auto"],
+        assigned_to_worker: true
+      }
+
+    offline_issue = %{manual_issue | title: "Offline dependency", description: "Wait for offline vendor"}
+    allowed_issue = %{manual_issue | title: "Ready task", description: "Runnable work"}
+
+    refute Client.candidate_visible_for_test(manual_issue)
+    refute Client.candidate_visible_for_test(offline_issue)
+    assert Client.candidate_visible_for_test(allowed_issue)
+  end
+
+  test "linear candidate filtering allows auto follow-up issues whose descriptions mention manual blockers" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_required_labels: ["exec:auto"],
+      tracker_excluded_text_terms: ["manual", "offline"]
+    )
+
+    issue =
+      %Issue{
+        id: "issue-78",
+        identifier: "MT-78",
+        title: "Monitor recruiter response",
+        description:
+          "Predecessor: A20 manual submit done\nExecution rule: wait until blocker is complete",
+        labels: ["exec:auto", "lane:follow"],
+        assigned_to_worker: true,
+        blocked_by: [%{id: "issue-human", identifier: "MT-HUMAN", state: "Done"}]
+      }
+
+    assert Client.candidate_visible_for_test(issue)
+  end
+
+  test "linear candidate filtering waits for open blockers and resumes after blocker is done" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_required_labels: ["exec:auto"],
+      tracker_terminal_states: ["Done", "Canceled", "Duplicate"]
+    )
+
+    blocked_issue =
+      %Issue{
+        id: "issue-88",
+        identifier: "MT-88",
+        title: "Resume after human task",
+        description: "Blocked by manual task",
+        labels: ["exec:auto"],
+        assigned_to_worker: true,
+        blocked_by: [%{id: "issue-human", identifier: "MT-HUMAN", state: "Waiting"}]
+      }
+
+    unblocked_issue = %{blocked_issue | blocked_by: [%{id: "issue-human", identifier: "MT-HUMAN", state: "Done"}]}
+
+    refute Client.candidate_visible_for_test(blocked_issue)
+    assert Client.candidate_visible_for_test(unblocked_issue)
   end
 
   test "linear client pagination merge helper preserves issue ordering" do
@@ -658,6 +857,11 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert Config.linear_endpoint() == "https://api.linear.app/graphql"
     assert Config.linear_api_token() == nil
     assert Config.linear_project_slug() == nil
+    assert Config.linear_team_key() == nil
+    assert Config.linear_scope() == nil
+    assert Config.linear_required_labels() == []
+    assert Config.linear_excluded_labels() == []
+    assert Config.linear_excluded_text_terms() == []
     assert Config.workspace_root() == Path.join(System.tmp_dir!(), "symphony_workspaces")
     assert Config.max_concurrent_agents() == 10
     assert Config.codex_command() == "codex app-server"
